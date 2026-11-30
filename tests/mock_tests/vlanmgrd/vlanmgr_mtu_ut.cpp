@@ -3,6 +3,7 @@
 #include "macaddress.h"
 #define private public
 #define protected public
+#include "warm_restart.h"
 #include "vlanmgr.h"
 #undef protected
 #undef private
@@ -52,6 +53,7 @@ namespace vlanmgr_mtu_ut
         shared_ptr<DBConnector> m_app_db;
         shared_ptr<DBConnector> m_state_db;
         shared_ptr<VlanMgr> m_vlanMgr;
+        shared_ptr<Table> m_cfgVlanTable;
         shared_ptr<Table> m_appVlanTable;
         Consumer *m_vlanConsumer;
 
@@ -61,6 +63,7 @@ namespace vlanmgr_mtu_ut
             m_config_db = make_shared<DBConnector>("CONFIG_DB", 0);
             m_app_db = make_shared<DBConnector>("APPL_DB", 0);
             m_state_db = make_shared<DBConnector>("STATE_DB", 0);
+            m_cfgVlanTable = make_shared<Table>(m_config_db.get(), CFG_VLAN_TABLE_NAME);
             m_appVlanTable = make_shared<Table>(m_app_db.get(), APP_VLAN_TABLE_NAME);
 
             gMacAddress = MacAddress("00:11:22:33:44:55");
@@ -68,6 +71,11 @@ namespace vlanmgr_mtu_ut
             mock_set_mtu_rc = 0;
             callback = cb;
 
+            createVlanMgr();
+        }
+
+        void createVlanMgr()
+        {
             /* Same table lists as vlanmgrd.cpp */
             vector<string> cfg_vlan_tables = {
                 CFG_VLAN_TABLE_NAME,
@@ -89,11 +97,15 @@ namespace vlanmgr_mtu_ut
         virtual void TearDown() override
         {
             callback = nullptr;
+            WarmStart::getInstance().m_enabled = false;
         }
 
         /* A CONFIG_DB VLAN update as the subscriber delivers it: the whole hash */
         void setVlan(const vector<FieldValueTuple> &fvs, size_t pending = 0)
         {
+            /* Replace the row, so an omitted field (e.g. mtu) is really gone */
+            m_cfgVlanTable->del(VLAN);
+            m_cfgVlanTable->set(VLAN, fvs);
             deque<KeyOpFieldsValuesTuple> entries;
             entries.push_back({ VLAN, SET_COMMAND, fvs });
             m_vlanConsumer->addToSync(entries);
@@ -103,11 +115,25 @@ namespace vlanmgr_mtu_ut
 
         void delVlan()
         {
+            m_cfgVlanTable->del(VLAN);
             deque<KeyOpFieldsValuesTuple> entries;
             entries.push_back({ VLAN, DEL_COMMAND, {} });
             m_vlanConsumer->addToSync(entries);
             m_vlanMgr->doTask();
             EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
+        }
+
+        size_t countCommands(const string &needle)
+        {
+            size_t n = 0;
+            for (const auto &c : mockCallArgs)
+            {
+                if (c.find(needle) != string::npos)
+                {
+                    n++;
+                }
+            }
+            return n;
         }
 
         size_t createCommands()
@@ -181,39 +207,65 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(appMtu(), "9100");
     }
 
-    /* An mtu above the Bridge's (which the kernel would refuse) is rejected
-     * like a malformed one: no host change, nothing published, the accepted
-     * mtu stays (buildimage #174) */
-    TEST_F(VlanMgrMtuTest, MtuAboveBridgeRejected)
+    /* An mtu above the Bridge's is clamped to the Bridge's mtu, so the VLAN
+     * stays usable and the value published to APPL_DB matches the kernel
+     * (buildimage #174) */
+    TEST_F(VlanMgrMtuTest, MtuAboveBridgeClamped)
     {
         setVlan({ { "vlanid", "100" }, { "mtu", "1600" } });
         for (auto mtu : { "9101", "9216" })
         {
             mockCallArgs.clear();
             setVlan({ { "vlanid", "100" }, { "mtu", mtu } });
-            EXPECT_TRUE(mockCallArgs.empty()) << mtu;
-            EXPECT_EQ(appMtu(), "1600") << mtu;
+            EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" })) << mtu;
+            EXPECT_EQ(appMtu(), "9100") << mtu;
             EXPECT_EQ(m_vlanMgr->m_vlans.count(VLAN), 1);
         }
 
-        /* Without an mtu before, the VLAN stays at the default */
+        /* Without an mtu before, the VLAN goes to the default */
         mockCallArgs.clear();
         setVlan({ { "vlanid", "100" } });
         EXPECT_EQ(appMtu(), "9100");
         mockCallArgs.clear();
         setVlan({ { "vlanid", "100" }, { "mtu", "9216" } });
-        EXPECT_TRUE(mockCallArgs.empty());
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
         EXPECT_EQ(appMtu(), "9100");
     }
 
-    /* A new VLAN with an mtu above the Bridge's is not created */
-    TEST_F(VlanMgrMtuTest, MtuAboveBridgeOnCreate)
+    /* A saved VLAN with a legacy mtu above the Bridge's is created at 9100 on
+     * a cold start instead of being dropped (buildimage #174) */
+    TEST_F(VlanMgrMtuTest, LegacyMtuClampedOnColdStart)
     {
+        m_cfgVlanTable->set(VLAN, { { "vlanid", "100" }, { "mtu", "9216" } });
+        createVlanMgr();
+
         setVlan({ { "vlanid", "100" }, { "mtu", "9216" } });
 
-        EXPECT_TRUE(mockCallArgs.empty());
-        EXPECT_TRUE(appMtu().empty());
-        EXPECT_EQ(m_vlanMgr->m_vlans.count(VLAN), 0);
+        EXPECT_EQ(createCommands(), 1);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+    }
+
+    /* The same on a warm start: the existing host VLAN is kept, the clamped
+     * mtu is published, and the VLAN leaves m_vlanReplay (buildimage #174) */
+    TEST_F(VlanMgrMtuTest, LegacyMtuClampedOnWarmStart)
+    {
+        Table stateVlanTable(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        stateVlanTable.set(VLAN, { { "state", "ok" } });
+        m_cfgVlanTable->set(VLAN, { { "vlanid", "100" }, { "mtu", "9216" } });
+
+        WarmStart::initialize("vlanmgrd", "swss");
+        WarmStart::getInstance().m_enabled = true;
+        createVlanMgr();
+        ASSERT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+
+        setVlan({ { "vlanid", "100" }, { "mtu", "9216" } });
+
+        EXPECT_EQ(createCommands(), 0);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
     }
 
     /* A failed mtu change is retried on the next pass without a new CONFIG_DB
@@ -256,6 +308,73 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(createCommands(), 1);
         EXPECT_EQ(appMtu(), "1600");
         EXPECT_TRUE(m_vlanMgr->isVlanStateOk(VLAN));
+    }
+
+    /* An mtu retry must not repeat the admin state or MAC changes from the
+     * same update; those are applied once, after the mtu succeeds */
+    TEST_F(VlanMgrMtuTest, MtuRetryDoesNotRepeatAdminOrMac)
+    {
+        setVlan({ { "vlanid", "100" }, { "mtu", "1600" },
+                  { "mac", "00:11:22:33:44:66" }, { "admin_status", "up" } });
+        mockCallArgs.clear();
+
+        mock_set_mtu_rc = 1;
+        setVlan({ { "vlanid", "100" }, { "mtu", "1500" },
+                  { "mac", "00:11:22:33:44:77" }, { "admin_status", "down" } }, 1);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "1500" }));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Vlan100 \"down\""), 0);
+        EXPECT_EQ(appMtu(), "1600");
+
+        /* A second failed pass still only retries the mtu */
+        mockCallArgs.clear();
+        m_vlanMgr->doTask();
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "1500" }));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Vlan100 \"down\""), 0);
+        EXPECT_EQ(appMtu(), "1600");
+
+        /* Once the mtu succeeds, the other changes are applied exactly once */
+        mock_set_mtu_rc = 0;
+        mockCallArgs.clear();
+        m_vlanMgr->doTask();
+        EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "1500" }));
+        EXPECT_EQ(countCommands("Vlan100 address"), 1);
+        EXPECT_EQ(countCommands("Vlan100 \"down\""), 1);
+        EXPECT_EQ(appMtu(), "1500");
+        string value;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", value));
+        EXPECT_EQ(value, "00:11:22:33:44:77");
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "admin_status", value));
+        EXPECT_EQ(value, "down");
+    }
+
+    /* Removing mtu from the desired row supersedes a pending retry of the old
+     * value, even though the Consumer merged the old SET into the new one */
+    TEST_F(VlanMgrMtuTest, MtuRemovalSupersedesPendingRetry)
+    {
+        setVlan({ { "vlanid", "100" }, { "mtu", "1600" } });
+        mockCallArgs.clear();
+
+        mock_set_mtu_rc = 1;
+        setVlan({ { "vlanid", "100" }, { "mtu", "1500" } }, 1);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "1500" }));
+        EXPECT_EQ(appMtu(), "1600");
+
+        /* The operator removes mtu while the 1500 change is still retrying */
+        mockCallArgs.clear();
+        setVlan({ { "vlanid", "100" } }, 1);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
+        EXPECT_EQ(appMtu(), "1600");
+
+        mock_set_mtu_rc = 0;
+        mockCallArgs.clear();
+        m_vlanMgr->doTask();
+        EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
+        EXPECT_EQ(countCommands(SET_MTU_CMD + "1500"), 0);
+        EXPECT_EQ(appMtu(), "9100");
     }
 
     /* Deleting the VLAN cancels a pending mtu retry */

@@ -407,22 +407,56 @@ void VlanMgr::doVlanTask(Consumer &consumer)
 
         if (op == SET_COMMAND)
         {
+            /*
+             * The Consumer merges a SET with the previous task for the same
+             * key, but a field removed from CONFIG_DB has no value in the
+             * notification, so the merged task can keep a stale value (for
+             * example an mtu that is being retried after the operator removed
+             * it). Use the current desired row whenever it is available.
+             */
+            vector<FieldValueTuple> desired;
+            if (m_cfgVlanTable.get(key, desired))
+            {
+                kfvFieldsValues(t) = desired;
+            }
+
             string admin_status;
+            bool has_admin_status = false;
             string mtu = DEFAULT_MTU_STR;
             string mac = gMacAddress.to_string();
+            bool has_mac = false;
             string hostif_name = "";
             vector<FieldValueTuple> fvVector;
             string members;
 
-            // Validate before creating or changing the host VLAN, and before
-            // forwarding the value to APPL_DB.
             for (const auto &fv : kfvFieldsValues(t))
             {
                 if (fvField(fv) == "mtu")
                 {
                     mtu = fvValue(fv);
                 }
+                else if (fvField(fv) == "admin_status")
+                {
+                    admin_status = fvValue(fv);
+                    has_admin_status = true;
+                }
+                else if (fvField(fv) == "members@")
+                {
+                    members = fvValue(fv);
+                }
+                else if (fvField(fv) == "mac")
+                {
+                    mac = fvValue(fv);
+                    has_mac = true;
+                }
+                else if (fvField(fv) == "host_ifname")
+                {
+                    hostif_name = fvValue(fv);
+                }
             }
+
+            // Validate before creating or changing the host VLAN, and before
+            // forwarding the value to APPL_DB.
             uint32_t mtu_value = 0;
             try
             {
@@ -441,15 +475,25 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 it = consumer.m_toSync.erase(it);
                 continue;
             }
-            /* The kernel refuses (ERANGE) an mtu above the Bridge's. Reject it
-             * here too, so that APPL_DB and the ASIC don't get it either. */
+
+            /*
+             * The kernel refuses (ERANGE) an mtu above the Bridge's, and a
+             * saved config from an older image may still contain one. Clamp it
+             * instead of dropping the VLAN, so the VLAN is still created and
+             * published after an upgrade.
+             */
+            bool mtu_clamped = false;
             if (mtu_value > BRIDGE_MTU)
             {
-                SWSS_LOG_ERROR("%s: mtu %u is above the maximum %d, discarding VLAN update",
-                               key.c_str(), mtu_value, BRIDGE_MTU);
-                it = consumer.m_toSync.erase(it);
-                continue;
+                SWSS_LOG_WARN("%s: legacy mtu %u is above the maximum %d, clamping to %d",
+                              key.c_str(), mtu_value, BRIDGE_MTU, BRIDGE_MTU);
+                mtu_value = BRIDGE_MTU;
+                mtu = DEFAULT_MTU_STR;
+                mtu_clamped = true;
             }
+
+            bool vlan_state_ok = isVlanStateOk(key);
+            bool skip_host_changes = false;
 
             /*
              * If state is already set for this vlan, but it doesn't exist in m_vlans set,
@@ -457,54 +501,35 @@ void VlanMgr::doVlanTask(Consumer &consumer)
              * Will hit this scenario for docker warm restart.
              *
              * Otherwise, it is new VLAN create or VLAN attribute update like admin_status/mtu change,
-             * proceed with regular processing.
+             * proceed with regular processing. A legacy over-limit mtu is processed even when
+             * the state is ok, so the clamped value is published and the replay can complete.
              */
-            if (isVlanStateOk(key) && m_vlans.find(key) == m_vlans.end())
+            if (vlan_state_ok && m_vlans.find(key) == m_vlans.end())
             {
-                SWSS_LOG_DEBUG("%s already created", kfvKey(t).c_str());
-                m_vlans.insert(key);
-                m_vlanReplay.erase(kfvKey(t));
-                it = consumer.m_toSync.erase(it);
-                continue;
+                if (!mtu_clamped)
+                {
+                    SWSS_LOG_DEBUG("%s already created", kfvKey(t).c_str());
+                    m_vlans.insert(key);
+                    m_vlanReplay.erase(kfvKey(t));
+                    it = consumer.m_toSync.erase(it);
+                    continue;
+                }
+                SWSS_LOG_DEBUG("%s already created, applying the clamped mtu", kfvKey(t).c_str());
+                skip_host_changes = true;
             }
 
             /* Add host VLAN when it has not been created. */
             if (m_vlans.find(key) == m_vlans.end())
             {
-                addHostVlan(vlan_id);
+                if (!vlan_state_ok)
+                {
+                    addHostVlan(vlan_id);
+                }
                 /* Not again when the mtu below is retried */
                 m_vlans.insert(key);
             }
             m_vlanReplay.erase(kfvKey(t));
 
-            /* set up host env .... */
-            for (auto i : kfvFieldsValues(t))
-            {
-                /* Set vlan admin status */
-                if (fvField(i) == "admin_status")
-                {
-                    admin_status = fvValue(i);
-                    setHostVlanAdminState(vlan_id, admin_status);
-                    fvVector.push_back(i);
-                }
-                /* Set vlan mtu */
-                else if (fvField(i) == "mtu")
-                {
-                    mtu = fvValue(i);
-                }
-                else if (fvField(i) == "members@") {
-                    members = fvValue(i);
-                }
-                else if (fvField(i) == "mac")
-                {
-                    mac = fvValue(i);
-                    setHostVlanMac(vlan_id, mac);
-                }
-                else if (fvField(i) == "host_ifname")
-                {
-                    hostif_name = fvValue(i);
-                }
-            }
             /*
              * Set the host VLAN mtu, on creation and on every change. The
              * VLAN netdev sits on the Bridge, whose mtu is fixed at
@@ -512,11 +537,32 @@ void VlanMgr::doVlanTask(Consumer &consumer)
              * field the VLAN goes back to the default, as in APPL_DB below.
              * If it fails, keep the update and retry it on the next pass, and
              * don't publish it, so that APPL_DB keeps the kernel's mtu.
+             *
+             * Do this before the admin state and MAC: those are unrelated host
+             * changes and must not be repeated when only the mtu is retried.
              */
             if (!setHostVlanMtu(vlan_id, mtu_value))
             {
                 it++;
                 continue;
+            }
+
+            if (!skip_host_changes)
+            {
+                if (has_admin_status)
+                {
+                    setHostVlanAdminState(vlan_id, admin_status);
+                }
+                if (has_mac)
+                {
+                    setHostVlanMac(vlan_id, mac);
+                }
+            }
+
+            if (has_admin_status)
+            {
+                FieldValueTuple a("admin_status", admin_status);
+                fvVector.push_back(a);
             }
 
             /* fvVector should not be empty */
