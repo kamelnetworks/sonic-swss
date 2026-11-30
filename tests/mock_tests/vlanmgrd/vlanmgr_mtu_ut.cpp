@@ -100,17 +100,22 @@ namespace vlanmgr_mtu_ut
             WarmStart::getInstance().m_enabled = false;
         }
 
-        /* A CONFIG_DB VLAN update as the subscriber delivers it: the whole hash */
-        void setVlan(const vector<FieldValueTuple> &fvs, size_t pending = 0)
+        void setVlanKey(const string &key, const vector<FieldValueTuple> &fvs, size_t pending = 0)
         {
             /* Replace the row, so an omitted field (e.g. mtu) is really gone */
-            m_cfgVlanTable->del(VLAN);
-            m_cfgVlanTable->set(VLAN, fvs);
+            m_cfgVlanTable->del(key);
+            m_cfgVlanTable->set(key, fvs);
             deque<KeyOpFieldsValuesTuple> entries;
-            entries.push_back({ VLAN, SET_COMMAND, fvs });
+            entries.push_back({ key, SET_COMMAND, fvs });
             m_vlanConsumer->addToSync(entries);
             m_vlanMgr->doTask();
             EXPECT_EQ(m_vlanConsumer->m_toSync.size(), pending);
+        }
+
+        /* A CONFIG_DB VLAN update as the subscriber delivers it: the whole hash */
+        void setVlan(const vector<FieldValueTuple> &fvs, size_t pending = 0)
+        {
+            setVlanKey(VLAN, fvs, pending);
         }
 
         void delVlan()
@@ -207,29 +212,28 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(appMtu(), "9100");
     }
 
-    /* An mtu above the Bridge's is clamped to the Bridge's mtu, so the VLAN
-     * stays usable and the value published to APPL_DB matches the kernel
+    /* A new over-limit mtu written at runtime is rejected like a malformed
+     * one: no host change, nothing published, the working value stays
      * (buildimage #174) */
-    TEST_F(VlanMgrMtuTest, MtuAboveBridgeClamped)
+    TEST_F(VlanMgrMtuTest, MtuAboveBridgeRejectedAtRuntime)
     {
         setVlan({ { "vlanid", "100" }, { "mtu", "1600" } });
         for (auto mtu : { "9101", "9216" })
         {
             mockCallArgs.clear();
             setVlan({ { "vlanid", "100" }, { "mtu", mtu } });
-            EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" })) << mtu;
-            EXPECT_EQ(appMtu(), "9100") << mtu;
+            EXPECT_TRUE(mockCallArgs.empty()) << mtu;
+            EXPECT_EQ(appMtu(), "1600") << mtu;
             EXPECT_EQ(m_vlanMgr->m_vlans.count(VLAN), 1);
         }
 
-        /* Without an mtu before, the VLAN goes to the default */
+        /* A new runtime VLAN with an over-limit mtu is not created either */
         mockCallArgs.clear();
-        setVlan({ { "vlanid", "100" } });
-        EXPECT_EQ(appMtu(), "9100");
-        mockCallArgs.clear();
-        setVlan({ { "vlanid", "100" }, { "mtu", "9216" } });
-        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
-        EXPECT_EQ(appMtu(), "9100");
+        setVlanKey("Vlan101", { { "vlanid", "101" }, { "mtu", "9216" } });
+        EXPECT_TRUE(mockCallArgs.empty());
+        string value;
+        EXPECT_FALSE(m_appVlanTable->hget("Vlan101", "mtu", value));
+        EXPECT_EQ(m_vlanMgr->m_vlans.count("Vlan101"), 0);
     }
 
     /* A saved VLAN with a legacy mtu above the Bridge's is created at 9100 on
@@ -245,6 +249,12 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
         EXPECT_EQ(appMtu(), "9100");
         EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+
+        /* The legacy row is recovered only once; a later runtime write is rejected */
+        mockCallArgs.clear();
+        setVlan({ { "vlanid", "100" }, { "mtu", "9216" } });
+        EXPECT_TRUE(mockCallArgs.empty());
+        EXPECT_EQ(appMtu(), "9100");
     }
 
     /* The same on a warm start: the existing host VLAN is kept, the clamped
@@ -266,6 +276,52 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
         EXPECT_EQ(appMtu(), "9100");
         EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+    }
+
+    /* A failed warm legacy clamp stays in m_vlanReplay and keeps the warm
+     * no-disruption behavior on the retry, including when a MAC is configured
+     * (buildimage #174) */
+    TEST_F(VlanMgrMtuTest, LegacyMtuWarmStartRetriedWithoutHostChanges)
+    {
+        Table stateVlanTable(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        stateVlanTable.set(VLAN, { { "state", "ok" } });
+        m_cfgVlanTable->set(VLAN, { { "vlanid", "100" }, { "mtu", "9216" },
+                                    { "mac", "00:11:22:33:44:66" } });
+
+        WarmStart::initialize("vlanmgrd", "swss");
+        WarmStart::getInstance().m_enabled = true;
+        createVlanMgr();
+        ASSERT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+
+        WarmStart::WarmStartState state;
+        WarmStart::getWarmStartState("vlanmgrd", state);
+        EXPECT_NE(state, WarmStart::RECONCILED);
+
+        mock_set_mtu_rc = 1;
+        setVlan({ { "vlanid", "100" }, { "mtu", "9216" },
+                  { "mac", "00:11:22:33:44:66" } }, 1);
+        EXPECT_EQ(createCommands(), 0);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
+        EXPECT_TRUE(appMtu().empty());
+        EXPECT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+        EXPECT_TRUE(m_vlanMgr->m_legacyMtuReplay.count(VLAN));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("/sbin/ip link set Bridge down"), 0);
+        WarmStart::getWarmStartState("vlanmgrd", state);
+        EXPECT_NE(state, WarmStart::RECONCILED);
+
+        mock_set_mtu_rc = 0;
+        mockCallArgs.clear();
+        m_vlanMgr->doTask();
+        EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
+        EXPECT_EQ(mtuCommands(), vector<string>({ SET_MTU_CMD + "9100" }));
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+        EXPECT_FALSE(m_vlanMgr->m_legacyMtuReplay.count(VLAN));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("/sbin/ip link set Bridge down"), 0);
+        WarmStart::getWarmStartState("vlanmgrd", state);
+        EXPECT_EQ(state, WarmStart::RECONCILED);
     }
 
     /* A failed mtu change is retried on the next pass without a new CONFIG_DB

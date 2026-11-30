@@ -23,6 +23,29 @@ using namespace swss;
 
 extern MacAddress gMacAddress;
 
+namespace
+{
+bool parseMtu(const std::string &mtu, uint32_t &mtu_value)
+{
+    try
+    {
+        size_t pos = 0;
+        unsigned long v = stoul(mtu, &pos);
+        if (mtu.empty() || mtu.find_first_not_of("0123456789") != string::npos ||
+            pos != mtu.size() || v == 0 || v > UINT32_MAX)
+        {
+            return false;
+        }
+        mtu_value = static_cast<uint32_t>(v);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+}
+
 VlanMgr::VlanMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames,
         const vector<string> &stateTableNames) :
         Orch(cfgDb, stateDb, tableNames, stateTableNames),
@@ -41,12 +64,34 @@ VlanMgr::VlanMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
 {
     SWSS_LOG_ENTER();
 
+    /*
+     * Remember the VLANs whose saved CONFIG_DB row has an mtu that only an
+     * older image would have accepted. They are recovered once, when the
+     * daemon starts or replays, and are rejected like any other over-limit
+     * write from then on.
+     */
+    vector<string> vlanKeys;
+    m_cfgVlanTable.getKeys(vlanKeys);
+    for (const auto &k : vlanKeys)
+    {
+        vector<FieldValueTuple> fvs;
+        if (!m_cfgVlanTable.get(k, fvs))
+        {
+            continue;
+        }
+        auto mtu = fvsGetValue(fvs, "mtu", true);
+        uint32_t mtu_value = 0;
+        if (mtu && parseMtu(*mtu, mtu_value) && mtu_value > BRIDGE_MTU)
+        {
+            m_legacyMtuReplay.insert(k);
+        }
+    }
+
     if (WarmStart::isWarmStart())
     {
-        vector<string> vlanKeys, vlanMemberKeys;
+        vector<string> vlanMemberKeys;
 
         /* cache all vlan and vlan member config */
-        m_cfgVlanTable.getKeys(vlanKeys);
         m_cfgVlanMemberTable.getKeys(vlanMemberKeys);
         for (auto k : vlanKeys)
         {
@@ -407,6 +452,8 @@ void VlanMgr::doVlanTask(Consumer &consumer)
 
         if (op == SET_COMMAND)
         {
+            bool warm_replay = m_vlanReplay.find(key) != m_vlanReplay.end();
+
             /*
              * The Consumer merges a SET with the previous task for the same
              * key, but a field removed from CONFIG_DB has no value in the
@@ -458,18 +505,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             // Validate before creating or changing the host VLAN, and before
             // forwarding the value to APPL_DB.
             uint32_t mtu_value = 0;
-            try
-            {
-                size_t pos = 0;
-                unsigned long v = stoul(mtu, &pos);
-                if (mtu.empty() || mtu.find_first_not_of("0123456789") != string::npos ||
-                    pos != mtu.size() || v == 0 || v > UINT32_MAX)
-                {
-                    throw std::invalid_argument(mtu);
-                }
-                mtu_value = static_cast<uint32_t>(v);
-            }
-            catch (...)
+            if (!parseMtu(mtu, mtu_value))
             {
                 SWSS_LOG_ERROR("%s: invalid mtu '%s', discarding VLAN update", key.c_str(), mtu.c_str());
                 it = consumer.m_toSync.erase(it);
@@ -477,14 +513,23 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             }
 
             /*
-             * The kernel refuses (ERANGE) an mtu above the Bridge's, and a
-             * saved config from an older image may still contain one. Clamp it
-             * instead of dropping the VLAN, so the VLAN is still created and
-             * published after an upgrade.
+             * The kernel refuses (ERANGE) an mtu above the Bridge's. A saved
+             * config from an older image may still contain one: recover that
+             * row once, when the daemon starts or replays, by clamping it to
+             * the Bridge's mtu. A new over-limit write at runtime is rejected
+             * like a malformed one, so the accepted host/APPL_DB value stays.
              */
             bool mtu_clamped = false;
             if (mtu_value > BRIDGE_MTU)
             {
+                bool legacy = m_legacyMtuReplay.find(key) != m_legacyMtuReplay.end();
+                if (!legacy)
+                {
+                    SWSS_LOG_ERROR("%s: mtu %u is above the maximum %d, rejecting VLAN update",
+                                   key.c_str(), mtu_value, BRIDGE_MTU);
+                    it = consumer.m_toSync.erase(it);
+                    continue;
+                }
                 SWSS_LOG_WARN("%s: legacy mtu %u is above the maximum %d, clamping to %d",
                               key.c_str(), mtu_value, BRIDGE_MTU, BRIDGE_MTU);
                 mtu_value = BRIDGE_MTU;
@@ -493,7 +538,8 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             }
 
             bool vlan_state_ok = isVlanStateOk(key);
-            bool skip_host_changes = false;
+            /* A warm replay keeps the host VLAN as it is until the update is applied. */
+            bool skip_host_changes = warm_replay && vlan_state_ok;
 
             /*
              * If state is already set for this vlan, but it doesn't exist in m_vlans set,
@@ -528,7 +574,6 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 /* Not again when the mtu below is retried */
                 m_vlans.insert(key);
             }
-            m_vlanReplay.erase(kfvKey(t));
 
             /*
              * Set the host VLAN mtu, on creation and on every change. The
@@ -587,6 +632,10 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             FieldValueTuple s("state", "ok");
             fvVector.push_back(s);
             m_stateVlanTable.set(key, fvVector);
+
+            /* The replay entry is done only once the clamped value is published. */
+            m_vlanReplay.erase(kfvKey(t));
+            m_legacyMtuReplay.erase(key);
 
             it = consumer.m_toSync.erase(it);
 
