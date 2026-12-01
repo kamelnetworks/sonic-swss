@@ -26,6 +26,16 @@ namespace
     std::map<sai_object_id_t, sai_object_id_t> g_ingress_samplepacket;
     std::map<sai_object_id_t, sai_object_id_t> g_egress_samplepacket;
 
+    extern "C" sai_status_t wrap_remove_port(sai_object_id_t port_id)
+    {
+        if (mirror_sample_port_wrap_ut::g_require_samplepacket_unbound_on_port_remove
+            && (g_ingress_samplepacket.count(port_id) || g_egress_samplepacket.count(port_id)))
+        {
+            return SAI_STATUS_OBJECT_IN_USE;
+        }
+        return g_real_port_api->remove_port(port_id);
+    }
+
     bool isIntercepted(sai_attr_id_t id)
     {
         return id == SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE
@@ -148,6 +158,7 @@ namespace mirror_sample_port_wrap_ut
 {
     bool g_fail_mirror_session_set = false;
     bool g_fail_samplepacket_enable_set = false;
+    bool g_require_samplepacket_unbound_on_port_remove = false;
     bool g_fail_samplepacket_create = false;
     bool g_fail_samplepacket_remove = false;
 
@@ -155,6 +166,7 @@ namespace mirror_sample_port_wrap_ut
     {
         g_fail_mirror_session_set = false;
         g_fail_samplepacket_enable_set = false;
+        g_require_samplepacket_unbound_on_port_remove = false;
         g_fail_samplepacket_create = false;
         g_fail_samplepacket_remove = false;
 
@@ -170,6 +182,7 @@ namespace mirror_sample_port_wrap_ut
         g_wrap_port_api = *sai_port_api;
         g_wrap_port_api.set_port_attribute = wrap_set_port_attribute;
         g_wrap_port_api.get_port_attribute = wrap_get_port_attribute;
+        g_wrap_port_api.remove_port = wrap_remove_port;
 
         g_real_samplepacket_api = sai_samplepacket_api;
         g_wrap_samplepacket_api = *sai_samplepacket_api;
@@ -186,6 +199,7 @@ namespace mirror_sample_port_wrap_ut
     {
         g_fail_mirror_session_set = false;
         g_fail_samplepacket_enable_set = false;
+        g_require_samplepacket_unbound_on_port_remove = false;
         g_fail_samplepacket_create = false;
         g_fail_samplepacket_remove = false;
 

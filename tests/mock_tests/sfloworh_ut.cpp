@@ -1587,6 +1587,7 @@ namespace sflow_test
     TEST_F(SflowOrchTest, PortDeleteUnbindsSflowWithoutWaitingForSessionDelete)
     {
         mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        mirror_sample_port_wrap_ut::g_require_samplepacket_unbound_on_port_remove = true;
         MockSflowOrch mock_orch;
         gDirectory.set(&mock_orch.get());
         setSflowGlobal(mock_orch, {{"admin_state", "up"}, {"sample_direction", "both"}});
