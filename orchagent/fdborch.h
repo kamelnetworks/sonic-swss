@@ -6,7 +6,10 @@
 #include "portsorch.h"
 #include "lib/fdb_defs.h"
 
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <unordered_map>
 
 class MacMoveGuard;
 
@@ -192,6 +195,18 @@ private:
                                const sai_fdb_entry_type_t&);
 
     bool isDestinationSame(FdbData &oldFdbData, FdbData &newFdbData);
+
+    struct UnmappedBpLogState
+    {
+        std::chrono::steady_clock::time_point last_logged;
+        uint64_t suppressed = 0;
+    };
+    static constexpr size_t MAX_UNMAPPED_BP_LOG_ENTRIES = 256;
+    std::unordered_map<sai_object_id_t, UnmappedBpLogState> m_unmappedBpLogState;
+    std::chrono::seconds m_unmappedBpLogInterval{60};
+    std::function<std::chrono::steady_clock::time_point()> m_steadyClockNow =
+        []() { return std::chrono::steady_clock::now(); };
+    bool shouldLogUnmappedBridgePortError(sai_object_id_t bridge_port_id, uint64_t &suppressed);
 };
 
 #endif /* SWSS_FDBORCH_H */
