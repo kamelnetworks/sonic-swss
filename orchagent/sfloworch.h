@@ -111,6 +111,7 @@ class SflowOrch : public Orch
 {
 public:
     SflowOrch(DBConnector* db, std::vector<std::string> &tableNames);
+    bool removePortSession(sai_object_id_t port_id);
 
 private:
     SflowPortInfoMap    m_sflowPortInfoMap;
@@ -133,7 +134,6 @@ private:
     bool sflowUpdateRate(sai_object_id_t port_id, uint32_t rate);
     bool sflowUpdateSampleDirection(sai_object_id_t port_id, string old_dir, string new_dir);
     uint32_t sflowSessionGetRate(sai_object_id_t sample_id);
-    bool handleSflowSessionDel(sai_object_id_t port_id);
     bool handleSflowSessionDelByAlias(const string &alias);
     bool releaseSflowPortInfo(SflowPortInfoMap::iterator port_info);
     bool sflowExtractInfo(vector<FieldValueTuple> &fvs, bool &admin, uint32_t &rate, string &dir);
