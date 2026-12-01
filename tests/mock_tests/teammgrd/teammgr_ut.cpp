@@ -840,6 +840,40 @@ namespace teammgr_ut
         EXPECT_EQ(consumer->m_toSync.size(), 0);
     }
 
+    /* kamelnetworks/sonic-buildimage#224: DPB deletes the CONFIG_DB PORT row
+     * before teammgrd processes the PORTCHANNEL_MEMBER DEL. The restore must
+     * not publish defaults to APPL_DB for a port that no longer exists, or
+     * portmgrd's DEL is undone and orchagent keeps the port. */
+    TEST_F(TeamMgrTest, testDeletedPortIsNotRestoredOnLagMemberRemoval)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        callback = cb_lag_member;
+        mock_port_master = "";
+        swss::Table cfg_port(m_config_db.get(), CFG_PORT_TABLE_NAME);
+        cfg_port.set("Ethernet0", { { "mtu", "1500" }, { "admin_status", "down" } });
+        swss::Table cfg_lag(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag.set("PortChannel99", { { "mtu", "9000" } });
+        ASSERT_EQ(teammgr.addLagMember("PortChannel99", "Ethernet0"), task_success);
+
+        // DPB removes the port and portmgrd already deleted it from APPL_DB.
+        cfg_port.del("Ethernet0");
+        swss::Table app_port(m_app_db.get(), APP_PORT_TABLE_NAME);
+        app_port.del("Ethernet0");
+        mock_port_master = "PortChannel99";
+
+        auto consumer = dynamic_cast<Consumer *>(teammgr.getExecutor(CFG_LAG_MEMBER_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync(swss::KeyOpFieldsValuesTuple{ "PortChannel99|Ethernet0", DEL_COMMAND, {} });
+        mockCallArgs.clear();
+        teammgr.doTask();
+
+        EXPECT_TRUE(commandSeen("/usr/bin/teamdctl \"PortChannel99\" port remove \"Ethernet0\""));
+        EXPECT_FALSE(commandSeen("link set dev \"Ethernet0\""));
+        std::vector<swss::FieldValueTuple> fvs;
+        EXPECT_FALSE(app_port.get("Ethernet0", fvs));
+        EXPECT_EQ(consumer->m_toSync.size(), 0);
+    }
+
     TEST_F(TeamMgrTest, testAppliedLagMemberMovedOrLostBeforeDelete)
     {
         // Netlink removal drives teamd/teamsyncd cleanup. A stale teamdctl
@@ -886,6 +920,8 @@ namespace teammgr_ut
         callback = cb_lag_member;
         mock_port_master = "PortChannel99";
         mock_remove_rc = 1;
+        swss::Table cfg_port(m_config_db.get(), CFG_PORT_TABLE_NAME);
+        cfg_port.set("Ethernet0", { { "mtu", "1500" }, { "admin_status", "down" } });
         auto consumer = dynamic_cast<Consumer *>(teammgr.getExecutor(CFG_LAG_MEMBER_TABLE_NAME));
         ASSERT_NE(consumer, nullptr);
         consumer->addToSync(swss::KeyOpFieldsValuesTuple{ "PortChannel99|Ethernet0", DEL_COMMAND, {} });
