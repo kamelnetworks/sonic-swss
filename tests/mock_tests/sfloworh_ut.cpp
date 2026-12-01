@@ -1668,4 +1668,85 @@ namespace sflow_test
         EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
     }
 
+    TEST_F(SflowOrchTest, PortDeleteWaitsForFailedIngressUnbindAndStillClearsEgress)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard sampleGuard;
+        mirror_sample_port_wrap_ut::g_require_samplepacket_unbound_on_port_remove = true;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, {{"admin_state", "up"}});
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        mock_orch.doSflowSessionTableTask({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "up"}, {"sample_rate", "2000"},
+                                        {"sample_direction", "both"}}}
+        });
+        ASSERT_NE(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        sai_attribute_t egress{};
+        egress.id = SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &egress), SAI_STATUS_SUCCESS);
+        ASSERT_NE(egress.value.oid, SAI_NULL_OBJECT_ID);
+
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({{"Ethernet0", DEL_COMMAND, {}}});
+        {
+            static decltype(sai_port_api->set_port_attribute) setPortAttribute;
+            setPortAttribute = sai_port_api->set_port_attribute;
+            ScopedSaiApiOverride<sai_port_api_t> portApi(sai_port_api);
+            portApi.api().set_port_attribute = [](sai_object_id_t id, const sai_attribute_t *attr) -> sai_status_t
+            {
+                if (attr->id == SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE &&
+                    attr->value.oid == SAI_NULL_OBJECT_ID)
+                {
+                    return SAI_STATUS_FAILURE;
+                }
+                return setPortAttribute(id, attr);
+            };
+            ScopedSaiApiOverride<sai_hostif_api_t> hostifApi(sai_hostif_api);
+            hostifApi.api().remove_hostif = [](sai_object_id_t) -> sai_status_t
+            {
+                ADD_FAILURE() << "Hostif removed before ingress sFlow unbind succeeded";
+                return SAI_STATUS_FAILURE;
+            };
+            static_cast<Orch*>(gPortsOrch)->doTask();
+        }
+
+        Port remaining;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_NE(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &egress), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(egress.value.oid, SAI_NULL_OBJECT_ID);
+
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+    }
+
+    TEST_F(SflowOrchTest, SessionDeleteProceedsPastDisabledSessionSet)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard sampleGuard;
+        MockSflowOrch mock_orch;
+        setSflowGlobal(mock_orch, {{"admin_state", "up"}});
+        const vector<FieldValueTuple> session = {
+            {"admin_state", "up"}, {"sample_rate", "2000"}
+        };
+        mock_orch.doSflowSessionTableTask({{"Ethernet4", SET_COMMAND, session}});
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port));
+        ASSERT_NE(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+
+        setSflowGlobal(mock_orch, {{"admin_state", "down"}});
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, session},
+            {"Ethernet4", DEL_COMMAND, {}}
+        });
+        mock_orch.drainSessionConsumer();
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        const auto &pending = mock_orch.sessionConsumer().m_toSync;
+        ASSERT_EQ(pending.size(), 1u);
+        EXPECT_EQ(pending.begin()->first, "Ethernet0");
+    }
+
 }
