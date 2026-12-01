@@ -7,6 +7,7 @@
 
 #include "orch.h"
 #include "portsorch.h"
+#include "warm_restart.h"
 
 #define SFLOW_DROP_MONITOR_CONFIG_PATH "/usr/share/sonic/templates/sflow_mod.json"
 
@@ -119,6 +120,9 @@ private:
     SflowDropMonitor    m_sflowDropMonitor;
     // Ports whose session is waiting for PortsOrch to create the port (logged once each)
     std::set<string>    m_sflowPendingPorts;
+    // True while replaying APP_DB after a warm restart; ports still carry their
+    // pre-restart samplepacket bindings until APPLY_VIEW reconciles them.
+    bool                m_isWarmRestoreStage = false;
 
 
     virtual void doTask(Consumer& consumer);
@@ -137,4 +141,7 @@ private:
     bool isSflowSamplePacket(sai_object_id_t oid);
     bool isSamplepacketFreeForSflow(sai_object_id_t port_id, sai_port_attr_t attr_id,
                                     sai_object_id_t sample_id, const char* dir_name);
+
+public:
+    void onWarmBootEnd() override;
 };
