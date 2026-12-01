@@ -298,6 +298,32 @@ namespace sflowmgr_ut
         EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
     }
 
+    TEST_F(SflowMgrTest, ReplacementPortSetBeforeSessionDeleteClearsOldOperSpeed)
+    {
+        enableSflow();
+        cfgPort("Ethernet0", {
+            {"speed", "100000"},
+            {"lanes", "0,1,2,3"}
+        });
+        statePortSpeed("Ethernet0", "50000");
+        cfgSflowSession("Ethernet0", true, "5000", "tx");
+        ASSERT_EQ(getSflowSampleRate("Ethernet0"), "5000");
+
+        // The PORT consumer observes the replacement first. Its old
+        // operational speed must not survive the change of lane group.
+        cfgPort("Ethernet0", {
+            {"speed", "100000"},
+            {"lanes", "4,5,6,7"}
+        });
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "100000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+        EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
+
+        statePortSpeed("Ethernet0", "25000");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "25000");
+    }
+
     TEST_F(SflowMgrTest, test_RateConfiguration)
     {
         enableSflow();

@@ -152,12 +152,20 @@ void SflowMgr::sflowUpdatePortInfo(Consumer &consumer)
                     new_lanes = fvValue(i);
                 }
             }
-            m_sflowPortConfMap[key].lanes = new_lanes;
-            if (m_sflowPortConfMap[key].speed != new_speed)
+            auto &info = m_sflowPortConfMap[key];
+            if (!info.lanes.empty() && !new_lanes.empty() && info.lanes != new_lanes)
             {
-                m_sflowPortConfMap[key].speed = new_speed;
+                // A replacement may reuse this alias before the old STATE_DB
+                // speed is removed. Use configured speed until the new port reports.
+                info.oper_speed = NA_SPEED;
+                rate_update = true;
+            }
+            info.lanes = new_lanes;
+            if (info.speed != new_speed)
+            {
+                info.speed = new_speed;
                 /* if oper_speed is set, no need to write to APP_DB */
-                if (m_sflowPortConfMap[key].oper_speed == NA_SPEED)
+                if (info.oper_speed == NA_SPEED)
                 {
                     rate_update = true;
                 }
