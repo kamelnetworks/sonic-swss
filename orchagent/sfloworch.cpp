@@ -1156,20 +1156,24 @@ bool SflowOrch::releaseSflowPortInfo(SflowPortInfoMap::iterator port_info)
 {
     uint32_t rate = sflowSessionGetRate(port_info->second.m_sample_id);
 
-    m_sflowPortInfoMap.erase(port_info);
-    m_sflowRateSampleMap[rate].ref_count--;
-    if (m_sflowRateSampleMap[rate].ref_count == 0)
+    auto session = m_sflowRateSampleMap.find(rate);
+    if (session->second.ref_count == 1)
     {
-        if (!sflowDestroySession(m_sflowRateSampleMap[rate]))
+        if (!sflowDestroySession(session->second))
         {
             return false;
         }
-        m_sflowRateSampleMap.erase(rate);
+        m_sflowRateSampleMap.erase(session);
     }
+    else
+    {
+        session->second.ref_count--;
+    }
+    m_sflowPortInfoMap.erase(port_info);
     return true;
 }
 
-bool SflowOrch::handleSflowSessionDel(sai_object_id_t port_id)
+bool SflowOrch::removePortSession(sai_object_id_t port_id)
 {
     auto sflowInfo = m_sflowPortInfoMap.find(port_id);
 
@@ -1368,7 +1372,7 @@ void SflowOrch::doTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            if (!handleSflowSessionDel(port.m_port_id))
+            if (!removePortSession(port.m_port_id))
             {
                 it++;
                 continue;

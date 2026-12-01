@@ -1584,4 +1584,87 @@ namespace sflow_test
         EXPECT_EQ(sessions.find(2000), sessions.end());
     }
 
+    TEST_F(SflowOrchTest, PortDeleteUnbindsSflowWithoutWaitingForSessionDelete)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, {{"admin_state", "up"}, {"sample_direction", "both"}});
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        Port sibling;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", sibling));
+
+        const vector<FieldValueTuple> session = {
+            {"admin_state", "up"},
+            {"sample_rate", "2000"},
+            {"sample_direction", "both"}
+        };
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, session},
+            {"Ethernet4", SET_COMMAND, session}
+        });
+        mock_orch.drainSessionConsumer();
+        ASSERT_TRUE(mock_orch.sessionConsumer().m_toSync.empty());
+        auto sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
+        ASSERT_EQ(sessions.at(2000).ref_count, 2u);
+        auto sample_id = sessions.at(2000).m_sample_id;
+        sai_attribute_t attr{};
+        attr.id = SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+        ASSERT_EQ(attr.value.oid, sample_id);
+        ASSERT_EQ(getIngressSamplepacket(port.m_port_id), sample_id);
+
+        removePortFromPortsOrch("Ethernet0");
+        EXPECT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(attr.value.oid, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
+        ASSERT_EQ(sessions.at(2000).ref_count, 1u);
+        EXPECT_EQ(getIngressSamplepacket(sibling.m_port_id), sample_id);
+
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", DEL_COMMAND, {}},
+            {"Ethernet4", DEL_COMMAND, {}}
+        });
+        mock_orch.drainSessionConsumer();
+        EXPECT_TRUE(mock_orch.sessionConsumer().m_toSync.empty());
+        removePortFromPortsOrch("Ethernet4");
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+    }
+
+    TEST_F(SflowOrchTest, PortDeleteRetriesFailedSflowSessionRemoval)
+    {
+        namespace sample_sai = mirror_sample_port_wrap_ut;
+        sample_sai::PortSampleSaiGuard saiPortSampleGuard;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, {{"admin_state", "up"}});
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        mock_orch.doSflowSessionTableTask({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "up"}, {"sample_rate", "2000"}}}
+        });
+        ASSERT_NE(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({{"Ethernet0", DEL_COMMAND, {}}});
+        sample_sai::g_fail_samplepacket_remove = true;
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port remaining;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_EQ(remaining.m_hif_id, port.m_hif_id);
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).at(2000).ref_count, 1u);
+
+        sample_sai::g_fail_samplepacket_remove = false;
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+    }
+
 }
