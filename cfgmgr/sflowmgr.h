@@ -19,6 +19,7 @@ struct SflowPortInfo
     bool        local_admin_cfg;
     bool        local_dir_cfg;
     std::string speed;
+    std::string lanes;
     std::string oper_speed;
     std::string rate;
     std::string admin;
@@ -31,11 +32,12 @@ typedef std::map<std::string, SflowPortInfo> SflowPortConfMap;
 class SflowMgr : public Orch
 {
 public:
-    SflowMgr(DBConnector *appDb, const std::vector<TableConnector>& tableNames);
+    SflowMgr(DBConnector *cfgDb, DBConnector *appDb, const std::vector<TableConnector>& tableNames);
     void readPortConfig();
 
     using Orch::doTask;
 private:
+    Table                  m_cfgPortTable;
     ProducerStateTable     m_appSflowTable;
     ProducerStateTable     m_appSflowSessionTable;
     SflowPortConfMap       m_sflowPortConfMap;
@@ -54,6 +56,7 @@ private:
     void sflowGetPortInfo(std::vector<FieldValueTuple> &fvs, SflowPortInfo &local_info);
     void sflowGetGlobalInfo(std::vector<FieldValueTuple> &fvs, const std::string& alias, const std::string& direction);
     bool isPortEnabled(const std::string& alias);
+    bool isCachedPortCurrent(const std::string& alias, std::string& speed, std::string& lanes);
     std::string findSamplingRate(const std::string& speed);
 };
 

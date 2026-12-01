@@ -10,8 +10,9 @@
 using namespace std;
 using namespace swss;
 
-SflowMgr::SflowMgr(DBConnector *appDb, const std::vector<TableConnector>& tableNames) :
+SflowMgr::SflowMgr(DBConnector *cfgDb, DBConnector *appDb, const std::vector<TableConnector>& tableNames) :
         Orch(tableNames),
+        m_cfgPortTable(cfgDb, CFG_PORT_TABLE_NAME),
         m_appSflowTable(appDb, APP_SFLOW_TABLE_NAME),
         m_appSflowSessionTable(appDb, APP_SFLOW_SESSION_TABLE_NAME)
 {
@@ -33,6 +34,34 @@ void SflowMgr::readPortConfig()
     {
         SWSS_LOG_ERROR("Consumer object for PORT_TABLE not found");
     }
+}
+
+bool SflowMgr::isCachedPortCurrent(const std::string& alias, std::string& speed, std::string& lanes)
+{
+    vector<FieldValueTuple> portConfig;
+    if (!m_cfgPortTable.get(alias, portConfig))
+    {
+        return false;
+    }
+
+    speed.clear();
+    lanes.clear();
+    for (auto i : portConfig)
+    {
+        if (fvField(i) == "speed")
+        {
+            speed = fvValue(i);
+        }
+        else if (fvField(i) == "lanes")
+        {
+            lanes = fvValue(i);
+        }
+    }
+
+    auto it = m_sflowPortConfMap.find(alias);
+    return it != m_sflowPortConfMap.end()
+        && it->second.speed == speed
+        && it->second.lanes == lanes;
 }
 
 bool SflowMgr::isPortEnabled(const std::string& alias)
@@ -100,6 +129,7 @@ void SflowMgr::sflowUpdatePortInfo(Consumer &consumer)
                 port_info.local_rate_cfg = false;
                 port_info.local_admin_cfg = false;
                 port_info.speed = ERROR_SPEED;
+                port_info.lanes = "";
                 port_info.oper_speed = NA_SPEED;
                 port_info.local_dir_cfg = false;
                 port_info.rate = "";
@@ -110,13 +140,19 @@ void SflowMgr::sflowUpdatePortInfo(Consumer &consumer)
 
             bool rate_update = false;
             string new_speed = ERROR_SPEED;
+            string new_lanes = "";
             for (auto i : values)
             {
                 if (fvField(i) == "speed")
                 {
                     new_speed = fvValue(i);
                 }
+                else if (fvField(i) == "lanes")
+                {
+                    new_lanes = fvValue(i);
+                }
             }
+            m_sflowPortConfMap[key].lanes = new_lanes;
             if (m_sflowPortConfMap[key].speed != new_speed)
             {
                 m_sflowPortConfMap[key].speed = new_speed;
@@ -565,19 +601,36 @@ void SflowMgr::doTask(Consumer &consumer)
                 else
                 {
                     m_appSflowSessionTable.del(key);
-                    m_sflowPortConfMap[key].local_rate_cfg = false;
-                    m_sflowPortConfMap[key].local_admin_cfg = false;
-                    m_sflowPortConfMap[key].local_dir_cfg = false;
-                    m_sflowPortConfMap[key].rate = "";
-                    m_sflowPortConfMap[key].admin = "";
-                    m_sflowPortConfMap[key].dir = "";
-
-                    /* If Global configured, set global session on port after local config is deleted */
-                    if (m_intfAllConf)
+                    auto port = m_sflowPortConfMap.find(key);
+                    if (port != m_sflowPortConfMap.end())
                     {
-                        vector<FieldValueTuple> fvs;
-                        sflowGetGlobalInfo(fvs, key, m_intfAllDir);
-                        m_appSflowSessionTable.set(key,fvs);
+                        auto &info = port->second;
+                        info.local_rate_cfg = false;
+                        info.local_admin_cfg = false;
+                        info.local_dir_cfg = false;
+                        info.rate.clear();
+                        info.admin.clear();
+                        info.dir = m_intfAllDir;
+
+                        // Forced breakout can delete PORT and SFLOW_SESSION before
+                        // either notification is handled. CONFIG_DB may already hold
+                        // the replacement under the old alias while the cache still
+                        // describes the old port. Never restore the default from that
+                        // stale speed: drop the cache and let the replacement PORT
+                        // SET publish the new session instead.
+                        string speed, lanes;
+                        if (!isCachedPortCurrent(key, speed, lanes))
+                        {
+                            SWSS_LOG_NOTICE("Port %s changed while its sFlow session was deleted, waiting for the replacement",
+                                            key.c_str());
+                            m_sflowPortConfMap.erase(port);
+                        }
+                        else if (m_gEnable && m_intfAllConf)
+                        {
+                            vector<FieldValueTuple> fvs;
+                            sflowGetGlobalInfo(fvs, key, info.dir);
+                            m_appSflowSessionTable.set(key, fvs);
+                        }
                     }
                 }
             }

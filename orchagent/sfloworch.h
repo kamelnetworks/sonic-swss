@@ -132,7 +132,7 @@ private:
     uint32_t sflowSessionGetRate(sai_object_id_t sample_id);
     bool handleSflowSessionDelByAlias(const string &alias);
     bool releaseSflowPortInfo(SflowPortInfoMap::iterator port_info);
-    void sflowExtractInfo(vector<FieldValueTuple> &fvs, bool &admin, uint32_t &rate, string &dir);
+    bool sflowExtractInfo(vector<FieldValueTuple> &fvs, bool &admin, uint32_t &rate, string &dir);
     void sflowExtractGlobalInfo(vector<FieldValueTuple> &fvs, bool &admin, uint32_t &rate, string &dir, int32_t &drop_monitor_limit);
     bool isSflowSamplePacket(sai_object_id_t oid);
     bool isSamplepacketFreeForSflow(sai_object_id_t port_id, sai_port_attr_t attr_id,
