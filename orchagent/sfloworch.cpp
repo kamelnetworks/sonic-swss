@@ -888,6 +888,7 @@ bool SflowOrch::sflowDelPort(sai_object_id_t port_id, string direction)
 {
     sai_attribute_t attr;
     sai_status_t    sai_rc;
+    bool            ret = true;
 
     SWSS_LOG_DEBUG("sflowDelPort  portOid %" PRIx64 " dir %s",
                            port_id, direction.c_str());
@@ -902,9 +903,9 @@ bool SflowOrch::sflowDelPort(sai_object_id_t port_id, string direction)
         {
             SWSS_LOG_ERROR("Failed to delete session on port %" PRIx64, port_id);
             task_process_status handle_status = handleSaiSetStatus(SAI_API_PORT, sai_rc);
-            if (handle_status != task_success)
+            if (handle_status != task_success && !parseHandleSaiStatusFailure(handle_status))
             {
-                return parseHandleSaiStatusFailure(handle_status);
+                ret = false;
             }
         }
     }
@@ -919,13 +920,13 @@ bool SflowOrch::sflowDelPort(sai_object_id_t port_id, string direction)
         {
             SWSS_LOG_ERROR("Failed to delete session on port %" PRIx64, port_id);
             task_process_status handle_status = handleSaiSetStatus(SAI_API_PORT, sai_rc);
-            if (handle_status != task_success)
+            if (handle_status != task_success && !parseHandleSaiStatusFailure(handle_status))
             {
-                return parseHandleSaiStatusFailure(handle_status);
+                ret = false;
             }
         }
     }
-    return true;
+    return ret;
 }
 
 bool SflowOrch::sflowUpdateSampleDirection(sai_object_id_t port_id, string old_dir, string new_dir)
@@ -1155,18 +1156,30 @@ uint32_t SflowOrch::sflowSessionGetRate(sai_object_id_t m_sample_id)
 bool SflowOrch::releaseSflowPortInfo(SflowPortInfoMap::iterator port_info)
 {
     uint32_t rate = sflowSessionGetRate(port_info->second.m_sample_id);
+    auto session = m_sflowRateSampleMap.find(rate);
+    if (session != m_sflowRateSampleMap.end())
+    {
+        if (session->second.ref_count <= 1)
+        {
+            if (!sflowDestroySession(session->second))
+            {
+                return false;
+            }
+            m_sflowRateSampleMap.erase(session);
+        }
+        else
+        {
+            session->second.ref_count--;
+        }
+    }
 
     m_sflowPortInfoMap.erase(port_info);
-    m_sflowRateSampleMap[rate].ref_count--;
-    if (m_sflowRateSampleMap[rate].ref_count == 0)
-    {
-        if (!sflowDestroySession(m_sflowRateSampleMap[rate]))
-        {
-            return false;
-        }
-        m_sflowRateSampleMap.erase(rate);
-    }
     return true;
+}
+
+bool SflowOrch::removePortSession(sai_object_id_t port_id)
+{
+    return handleSflowSessionDel(port_id);
 }
 
 bool SflowOrch::handleSflowSessionDel(sai_object_id_t port_id)
@@ -1253,6 +1266,19 @@ void SflowOrch::doTask(Consumer &consumer)
             continue;
         }
 
+        if (op == SET_COMMAND && gPortsOrch->isPortRemovalPending(alias))
+        {
+            /* Dynamic port breakout is still removing the old port under this
+             * alias. Wait until PortsOrch removes it and creates the replacement
+             * port instead of binding the new session onto the dying port. */
+            if (m_sflowPendingPorts.insert(alias).second)
+            {
+                SWSS_LOG_NOTICE("Port %s is pending removal, sFlow session is deferred", alias.c_str());
+            }
+            it++;
+            continue;
+        }
+
         if (m_sflowPendingPorts.erase(alias))
         {
             SWSS_LOG_NOTICE("Port %s exists now, applying its deferred sFlow session", alias.c_str());
@@ -1266,7 +1292,8 @@ void SflowOrch::doTask(Consumer &consumer)
 
             if (!m_sflowStatus)
             {
-                return;
+                it++;
+                continue;
             }
             auto sflowInfo = m_sflowPortInfoMap.find(port.m_port_id);
             if (sflowInfo != m_sflowPortInfoMap.end())

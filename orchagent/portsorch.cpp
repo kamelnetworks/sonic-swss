@@ -41,6 +41,7 @@
 #include "fdborch.h"
 #include "p4orch/p4orch.h"
 #include "switchorch.h"
+#include "sfloworch.h"
 #include "stringutility.h"
 #include "subscriberstatetable.h"
 #include "warm_restart.h"
@@ -1812,6 +1813,37 @@ bool PortsOrch::isPortAdminUp(const string &alias)
     }
 
     return it->second.m_admin_state_up;
+}
+
+bool PortsOrch::isPortRemovalPending(const string &alias) const
+{
+    if (m_portRemovalDeferred.find(alias) != m_portRemovalDeferred.end())
+    {
+        return true;
+    }
+
+    auto consumerIt = m_consumerMap.find(APP_PORT_TABLE_NAME);
+    if (consumerIt == m_consumerMap.end())
+    {
+        return false;
+    }
+
+    auto *consumer = dynamic_cast<const Consumer *>(consumerIt->second.get());
+    if (!consumer)
+    {
+        return false;
+    }
+
+    auto range = consumer->m_toSync.equal_range(alias);
+    for (auto it = range.first; it != range.second; ++it)
+    {
+        if (kfvOp(it->second) == DEL_COMMAND)
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool PortsOrch::setPortAdminStatusByAlias(const string &alias, bool up)
@@ -5968,6 +6000,21 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 SWSS_LOG_WARN("Cannot remove port as bridge port OID is present %" PRIx64 , bridge_port_oid);
                 it++;
                 continue;
+            }
+
+            /*
+             * Unbind any sFlow samplepacket session before hostif teardown and
+             * SAI port removal so PORT DEL does not race with SFLOW_SESSION DEL
+             * and leave SAI_PORT_ATTR_{INGRESS,EGRESS}_SAMPLEPACKET_ENABLE bound.
+             */
+            if (auto *sflow_orch = gDirectory.get<SflowOrch*>())
+            {
+                if (!sflow_orch->removePortSession(port_id))
+                {
+                    SWSS_LOG_WARN("Unable to remove port %s: sFlow session cleanup pending", alias.c_str());
+                    it++;
+                    continue;
+                }
             }
 
             if (m_portList[alias].m_init)

@@ -60,6 +60,11 @@ bool PortsOrch::isPortAdminUp(const string &alias)
     return true;
 }
 
+bool PortsOrch::isPortRemovalPending(const string &alias) const
+{
+    return false;
+}
+
 std::map<string, Port> &PortsOrch::getAllPorts()
 {
     return m_portList;

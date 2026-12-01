@@ -159,6 +159,7 @@ public:
     bool isConfigDone();
     bool isGearboxEnabled();
     bool isPortAdminUp(const string &alias);
+    bool isPortRemovalPending(const string &alias) const;
     bool setPortAdminStatusByAlias(const string &alias, bool up);
 
     map<string, Port>& getAllPorts();

@@ -341,6 +341,15 @@ namespace sflow_test
         return attr.value.oid;
     }
 
+    sai_object_id_t getEgressSamplepacket(sai_object_id_t port_id)
+    {
+        sai_attribute_t attr;
+        attr.id = SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        attr.value.oid = SAI_NULL_OBJECT_ID;
+        EXPECT_EQ(sai_port_api->get_port_attribute(port_id, 1, &attr), SAI_STATUS_SUCCESS);
+        return attr.value.oid;
+    }
+
     void setDropMonitorLimit(MockSflowOrch &mock_orch, const string &limit)
     {
         auto table = deque<KeyOpFieldsValuesTuple>(
@@ -1582,6 +1591,348 @@ namespace sflow_test
         EXPECT_TRUE(info.empty());
         sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
         EXPECT_EQ(sessions.find(2000), sessions.end());
+    }
+
+    // Emulates sairedis meta_port_remove_validation: refuse remove_port while
+    // INGRESS/EGRESS_SAMPLEPACKET_ENABLE is still bound, and track whether
+    // hostif teardown occurred before samplepacket unbind.
+    class ScopedStrictPortRemoveGuard final
+    {
+    public:
+        ScopedStrictPortRemoveGuard()
+            : port_api_override(sai_port_api)
+            , hostif_api_override(sai_hostif_api)
+        {
+            auto &st = state();
+            st = {};
+            st.orig_remove_port = port_api_override.api().remove_port;
+            st.orig_remove_hostif = hostif_api_override.api().remove_hostif;
+            port_api_override.api().remove_port = strictRemovePort;
+            hostif_api_override.api().remove_hostif = trackRemoveHostif;
+        }
+
+        ~ScopedStrictPortRemoveGuard()
+        {
+            state() = {};
+        }
+
+        ScopedStrictPortRemoveGuard(const ScopedStrictPortRemoveGuard &) = delete;
+        ScopedStrictPortRemoveGuard &operator=(const ScopedStrictPortRemoveGuard &) = delete;
+
+        void trackPortHostif(sai_object_id_t hif_id, sai_object_id_t port_id)
+        {
+            state().hif_to_port[hif_id] = port_id;
+        }
+
+        size_t blockedPortRemoves() const
+        {
+            return state().blocked_port_removes;
+        }
+
+        bool hostifRemoved(sai_object_id_t hif_id) const
+        {
+            return state().removed_hostifs.count(hif_id) > 0;
+        }
+
+        bool hostifRemovedWhileSampleBound() const
+        {
+            return state().hostif_removed_while_sample_bound;
+        }
+
+    private:
+        struct State
+        {
+            ObjectTracker::RemoveFn orig_remove_port = nullptr;
+            ObjectTracker::RemoveFn orig_remove_hostif = nullptr;
+            std::map<sai_object_id_t, sai_object_id_t> hif_to_port;
+            std::set<sai_object_id_t> removed_hostifs;
+            size_t blocked_port_removes = 0;
+            bool hostif_removed_while_sample_bound = false;
+        };
+
+        static State &state()
+        {
+            static State st;
+            return st;
+        }
+
+        static bool isSamplepacketBound(sai_object_id_t port_id)
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE;
+            attr.value.oid = SAI_NULL_OBJECT_ID;
+            if (sai_port_api->get_port_attribute(port_id, 1, &attr) == SAI_STATUS_SUCCESS &&
+                attr.value.oid != SAI_NULL_OBJECT_ID)
+            {
+                return true;
+            }
+            attr.id = SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+            attr.value.oid = SAI_NULL_OBJECT_ID;
+            if (sai_port_api->get_port_attribute(port_id, 1, &attr) == SAI_STATUS_SUCCESS &&
+                attr.value.oid != SAI_NULL_OBJECT_ID)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        static sai_status_t strictRemovePort(sai_object_id_t port_id)
+        {
+            auto &st = state();
+            if (isSamplepacketBound(port_id))
+            {
+                st.blocked_port_removes++;
+                return SAI_STATUS_OBJECT_IN_USE;
+            }
+            return st.orig_remove_port(port_id);
+        }
+
+        static sai_status_t trackRemoveHostif(sai_object_id_t hif_id)
+        {
+            auto &st = state();
+            st.removed_hostifs.insert(hif_id);
+            auto it = st.hif_to_port.find(hif_id);
+            if (it != st.hif_to_port.end() && isSamplepacketBound(it->second))
+            {
+                st.hostif_removed_while_sample_bound = true;
+            }
+            return st.orig_remove_hostif(hif_id);
+        }
+
+        ScopedSaiApiOverride<sai_port_api_t> port_api_override;
+        ScopedSaiApiOverride<sai_hostif_api_t> hostif_api_override;
+    };
+
+    /* Dynamic port breakout: deleting a port with a bound sFlow sample session
+     * must unbind ingress/egress SAMPLEPACKET_ENABLE before hostif teardown and
+     * SAI port removal (kamelnetworks/sonic-buildimage#202). */
+    TEST_F(SflowOrchTest, PortDeleteUnbindsSamplepacketBeforeRemove)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        ScopedStrictPortRemoveGuard strictRemoveGuard;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, { {"admin_state", "up"}, {"sample_direction", "both"} });
+
+        Port port0;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port0));
+        Port port4;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port4));
+        strictRemoveGuard.trackPortHostif(port0.m_hif_id, port0.m_port_id);
+        strictRemoveGuard.trackPortHostif(port4.m_hif_id, port4.m_port_id);
+
+        const vector<FieldValueTuple> session_fvs = {
+            {"admin_state", "up"},
+            {"sample_rate", "2000"},
+            {"sample_direction", "both"}
+        };
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, session_fvs},
+            {"Ethernet4", SET_COMMAND, session_fvs}
+        });
+        mock_orch.drainSessionConsumer();
+        ASSERT_TRUE(mock_orch.sessionConsumer().m_toSync.empty());
+
+        auto sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
+        ASSERT_NE(sessions.find(2000), sessions.end());
+        ASSERT_EQ(sessions.at(2000).ref_count, 2u);
+        const sai_object_id_t sample_id = sessions.at(2000).m_sample_id;
+        ASSERT_EQ(getIngressSamplepacket(port0.m_port_id), sample_id);
+        ASSERT_EQ(getEgressSamplepacket(port0.m_port_id), sample_id);
+
+        // Order 1: PORT DEL reaches PortsOrch before SFLOW_SESSION DEL reaches SflowOrch.
+        removePortFromPortsOrch("Ethernet0");
+        EXPECT_EQ(strictRemoveGuard.blockedPortRemoves(), 0u);
+        EXPECT_FALSE(strictRemoveGuard.hostifRemovedWhileSampleBound());
+        EXPECT_EQ(getIngressSamplepacket(port0.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(getEgressSamplepacket(port0.m_port_id), SAI_NULL_OBJECT_ID);
+
+        // Shared samplepacket stays alive for Ethernet4.
+        sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
+        ASSERT_NE(sessions.find(2000), sessions.end());
+        EXPECT_EQ(sessions.at(2000).ref_count, 1u);
+        EXPECT_EQ(getIngressSamplepacket(port4.m_port_id), sample_id);
+        EXPECT_EQ(getEgressSamplepacket(port4.m_port_id), sample_id);
+
+        // Late SFLOW_SESSION DEL for Ethernet0 is a clean no-op.
+        mock_orch.sessionConsumer().addToSync({ {"Ethernet0", DEL_COMMAND, {}} });
+        mock_orch.drainSessionConsumer();
+        EXPECT_TRUE(mock_orch.sessionConsumer().m_toSync.empty());
+        EXPECT_EQ(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).at(2000).ref_count, 1u);
+
+        // Order 2: SFLOW_SESSION DEL arrives before PORT DEL.
+        mock_orch.sessionConsumer().addToSync({ {"Ethernet4", DEL_COMMAND, {}} });
+        mock_orch.drainSessionConsumer();
+        EXPECT_TRUE(mock_orch.sessionConsumer().m_toSync.empty());
+        EXPECT_EQ(getIngressSamplepacket(port4.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(getEgressSamplepacket(port4.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowPortInfoMap(mock_orch.get()).empty());
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+
+        removePortFromPortsOrch("Ethernet4");
+        EXPECT_EQ(strictRemoveGuard.blockedPortRemoves(), 0u);
+        EXPECT_FALSE(strictRemoveGuard.hostifRemovedWhileSampleBound());
+    }
+
+    /* Transient samplepacket removal failure defers port teardown without
+     * removing hostif or leaking the session reference; retry completes it. */
+    TEST_F(SflowOrchTest, PortDeleteRetriesWhenSflowCleanupFailsTransiently)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        ScopedStrictPortRemoveGuard strictRemoveGuard;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, { {"admin_state", "up"} });
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        strictRemoveGuard.trackPortHostif(port.m_hif_id, port.m_port_id);
+
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {
+                {"admin_state", "up"},
+                {"sample_rate", "2000"},
+                {"sample_direction", "rx"}
+            }}
+        });
+        mock_orch.drainSessionConsumer();
+        ASSERT_NE(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({ {"Ethernet0", DEL_COMMAND, {}} });
+
+        mirror_sample_port_wrap_ut::g_fail_samplepacket_remove = true;
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        // Port and hostif stay intact while sFlow session removal is retried.
+        Port remaining;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_FALSE(strictRemoveGuard.hostifRemoved(port.m_hif_id));
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        auto sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
+        ASSERT_NE(sessions.find(2000), sessions.end());
+        EXPECT_EQ(sessions.at(2000).ref_count, 1u);
+
+        mirror_sample_port_wrap_ut::g_fail_samplepacket_remove = false;
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_EQ(strictRemoveGuard.blockedPortRemoves(), 0u);
+        EXPECT_FALSE(strictRemoveGuard.hostifRemovedWhileSampleBound());
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowPortInfoMap(mock_orch.get()).empty());
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+    }
+
+    /* Same-alias breakout replacement: a new SFLOW_SESSION SET arriving while
+     * PortsOrch still has a pending DEL for the old port must wait for the
+     * replacement port instead of re-binding the dying port. */
+    TEST_F(SflowOrchTest, SflowSessionSetDefersWhilePortRemovalIsPending)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        ScopedStrictPortRemoveGuard strictRemoveGuard;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, { {"admin_state", "up"} });
+
+        Port old_port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", old_port));
+        strictRemoveGuard.trackPortHostif(old_port.m_hif_id, old_port.m_port_id);
+        auto port_fvs = ut_helper::getInitialSaiPorts().at("Ethernet0");
+
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {
+                {"admin_state", "up"},
+                {"sample_rate", "100000"},
+                {"sample_direction", "rx"}
+            }}
+        });
+        mock_orch.drainSessionConsumer();
+        ASSERT_NE(getIngressSamplepacket(old_port.m_port_id), SAI_NULL_OBJECT_ID);
+
+        // Queue PORT DEL in PortsOrch without executing it yet.
+        auto port_consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        ASSERT_NE(port_consumer, nullptr);
+        port_consumer->addToSync({ {"Ethernet0", DEL_COMMAND, {}} });
+        ASSERT_TRUE(gPortsOrch->isPortRemovalPending("Ethernet0"));
+
+        // Both old DEL and replacement SET arrive at SflowOrch while old_port still exists.
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", DEL_COMMAND, {}},
+            {"Ethernet0", SET_COMMAND, {
+                {"admin_state", "up"},
+                {"sample_rate", "25000"},
+                {"sample_direction", "rx"}
+            }}
+        });
+        mock_orch.drainSessionConsumer();
+
+        // DEL unbound old_port; replacement SET stays deferred instead of binding old_port.
+        EXPECT_EQ(getIngressSamplepacket(old_port.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(mock_orch.sessionConsumer().m_toSync.size(), 1u);
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowPortInfoMap(mock_orch.get()).empty());
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+
+        // PortsOrch removes old_port and creates the replacement port.
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        Port check_port;
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet0", check_port));
+        EXPECT_EQ(strictRemoveGuard.blockedPortRemoves(), 0u);
+        EXPECT_FALSE(strictRemoveGuard.hostifRemovedWhileSampleBound());
+
+        addPortToPortsOrch("Ethernet0", port_fvs);
+        Port new_port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", new_port));
+        ASSERT_FALSE(gPortsOrch->isPortRemovalPending("Ethernet0"));
+
+        // Deferred SET now binds to the replacement port.
+        mock_orch.drainSessionConsumer();
+        EXPECT_TRUE(mock_orch.sessionConsumer().m_toSync.empty());
+        auto info = Portal::SflowOrchInternal::getSflowPortInfoMap(mock_orch.get());
+        ASSERT_NE(info.find(new_port.m_port_id), info.end());
+        auto sessions = Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get());
+        ASSERT_NE(sessions.find(25000), sessions.end());
+        EXPECT_EQ(sessions.at(25000).ref_count, 1u);
+        EXPECT_EQ(getIngressSamplepacket(new_port.m_port_id), sessions.at(25000).m_sample_id);
+    }
+
+    /* A pending SET while global sFlow is disabled must not starve DEL tasks
+     * for later ports in the same consumer map. */
+    TEST_F(SflowOrchTest, SflowSessionDelProceedsWhenSflowGloballyDisabled)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        MockSflowOrch mock_orch;
+        setSflowGlobal(mock_orch, { {"admin_state", "up"} });
+
+        Port port4;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port4));
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet4", SET_COMMAND, {
+                {"admin_state", "up"},
+                {"sample_rate", "2000"},
+                {"sample_direction", "rx"}
+            }}
+        });
+        mock_orch.drainSessionConsumer();
+        ASSERT_NE(getIngressSamplepacket(port4.m_port_id), SAI_NULL_OBJECT_ID);
+
+        setSflowGlobal(mock_orch, { {"admin_state", "down"} });
+        ASSERT_FALSE(Portal::SflowOrchInternal::getSflowStatusEnable(mock_orch.get()));
+
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {
+                {"admin_state", "up"},
+                {"sample_rate", "1000"},
+                {"sample_direction", "rx"}
+            }},
+            {"Ethernet4", DEL_COMMAND, {}}
+        });
+        mock_orch.drainSessionConsumer();
+
+        EXPECT_EQ(getIngressSamplepacket(port4.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowPortInfoMap(mock_orch.get()).empty());
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+        EXPECT_EQ(mock_orch.sessionConsumer().m_toSync.size(), 1u);
     }
 
 }
