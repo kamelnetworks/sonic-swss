@@ -36,6 +36,34 @@ void SflowMgr::readPortConfig()
     }
 }
 
+bool SflowMgr::isCachedPortCurrent(const std::string& alias, std::string& speed, std::string& lanes)
+{
+    vector<FieldValueTuple> portConfig;
+    if (!m_cfgPortTable.get(alias, portConfig))
+    {
+        return false;
+    }
+
+    speed.clear();
+    lanes.clear();
+    for (auto i : portConfig)
+    {
+        if (fvField(i) == "speed")
+        {
+            speed = fvValue(i);
+        }
+        else if (fvField(i) == "lanes")
+        {
+            lanes = fvValue(i);
+        }
+    }
+
+    auto it = m_sflowPortConfMap.find(alias);
+    return it != m_sflowPortConfMap.end()
+        && it->second.speed == speed
+        && it->second.lanes == lanes;
+}
+
 bool SflowMgr::isPortEnabled(const std::string& alias)
 {
     /* Checks if the sflow is enabled on the port */
@@ -101,6 +129,7 @@ void SflowMgr::sflowUpdatePortInfo(Consumer &consumer)
                 port_info.local_rate_cfg = false;
                 port_info.local_admin_cfg = false;
                 port_info.speed = ERROR_SPEED;
+                port_info.lanes = "";
                 port_info.oper_speed = NA_SPEED;
                 port_info.local_dir_cfg = false;
                 port_info.rate = "";
@@ -111,13 +140,19 @@ void SflowMgr::sflowUpdatePortInfo(Consumer &consumer)
 
             bool rate_update = false;
             string new_speed = ERROR_SPEED;
+            string new_lanes = "";
             for (auto i : values)
             {
                 if (fvField(i) == "speed")
                 {
                     new_speed = fvValue(i);
                 }
+                else if (fvField(i) == "lanes")
+                {
+                    new_lanes = fvValue(i);
+                }
             }
+            m_sflowPortConfMap[key].lanes = new_lanes;
             if (m_sflowPortConfMap[key].speed != new_speed)
             {
                 m_sflowPortConfMap[key].speed = new_speed;
@@ -578,9 +613,19 @@ void SflowMgr::doTask(Consumer &consumer)
                         info.dir = m_intfAllDir;
 
                         // Forced breakout can delete PORT and SFLOW_SESSION before
-                        // either notification is handled. The cached port may be stale.
-                        vector<FieldValueTuple> portConfig;
-                        if (m_gEnable && m_intfAllConf && m_cfgPortTable.get(key, portConfig))
+                        // either notification is handled. CONFIG_DB may already hold
+                        // the replacement under the old alias while the cache still
+                        // describes the old port. Never restore the default from that
+                        // stale speed: drop the cache and let the replacement PORT
+                        // SET publish the new session instead.
+                        string speed, lanes;
+                        if (!isCachedPortCurrent(key, speed, lanes))
+                        {
+                            SWSS_LOG_NOTICE("Port %s changed while its sFlow session was deleted, waiting for the replacement",
+                                            key.c_str());
+                            m_sflowPortConfMap.erase(port);
+                        }
+                        else if (m_gEnable && m_intfAllConf)
                         {
                             vector<FieldValueTuple> fvs;
                             sflowGetGlobalInfo(fvs, key, info.dir);

@@ -19,6 +19,7 @@ struct SflowPortInfo
     bool        local_admin_cfg;
     bool        local_dir_cfg;
     std::string speed;
+    std::string lanes;
     std::string oper_speed;
     std::string rate;
     std::string admin;
@@ -55,6 +56,7 @@ private:
     void sflowGetPortInfo(std::vector<FieldValueTuple> &fvs, SflowPortInfo &local_info);
     void sflowGetGlobalInfo(std::vector<FieldValueTuple> &fvs, const std::string& alias, const std::string& direction);
     bool isPortEnabled(const std::string& alias);
+    bool isCachedPortCurrent(const std::string& alias, std::string& speed, std::string& lanes);
     std::string findSamplingRate(const std::string& speed);
 };
 
