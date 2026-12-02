@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 
 #include "portsorch.h"
 #include "intfsorch.h"
@@ -4787,6 +4788,175 @@ bool PortsOrch::getHigherLaneSibling(const string &alias, string &sibling) const
     return false;
 }
 
+void PortsOrch::recordPortIndexFirstLane(const PortConfig &pCfg)
+{
+    if (!pCfg.index.is_set || pCfg.lanes.value.empty())
+    {
+        return;
+    }
+
+    const uint32_t first = *pCfg.lanes.value.begin();
+    auto idxIt = m_portIndexFirstLane.find(pCfg.index.value);
+    if (idxIt == m_portIndexFirstLane.end() || first < idxIt->second)
+    {
+        m_portIndexFirstLane[pCfg.index.value] = first;
+    }
+}
+
+bool PortsOrch::hasActiveLane(uint32_t lane) const
+{
+    for (const auto &qit : m_portListLaneMap)
+    {
+        if (qit.first.count(lane) > 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * Some SAIs (Broadcom TD3) require a port macro's first lane to be active
+ * before higher-lane sister ports can be created ("1st lane of PM cannot be
+ * inactive"). Consumer::m_toSync is keyed by port alias, so e.g. Ethernet10
+ * and Ethernet11 sort before Ethernet8 and Ethernet9. Return true (and the
+ * sibling's alias) while another pending uncreated SET task in taskMap for the
+ * same front-panel port (same configured index) holds a lower first lane.
+ */
+bool PortsOrch::getPendingLowerLaneSibling(const SyncMap &taskMap, const PortConfig &pCfg, string &sibling) const
+{
+    if (!pCfg.index.is_set || pCfg.lanes.value.empty())
+    {
+        return false;
+    }
+
+    const uint32_t index = pCfg.index.value;
+    const uint32_t first = *pCfg.lanes.value.begin();
+
+    for (const auto &entry : taskMap)
+    {
+        const auto &otherKey = entry.first;
+        const auto &t = entry.second;
+        if (otherKey == pCfg.key || kfvOp(t) != SET_COMMAND || m_portList.count(otherKey) > 0)
+        {
+            continue;
+        }
+
+        string lanesStr;
+        string indexStr;
+        auto cfgIt = m_portConfigMap.find(otherKey);
+        if (cfgIt != m_portConfigMap.end())
+        {
+            auto lit = cfgIt->second.find("lanes");
+            if (lit != cfgIt->second.end())
+            {
+                lanesStr = lit->second;
+            }
+            auto iit = cfgIt->second.find("index");
+            if (iit != cfgIt->second.end())
+            {
+                indexStr = iit->second;
+            }
+        }
+        for (const auto &fv : kfvFieldsValues(t))
+        {
+            if (fvField(fv) == "lanes")
+            {
+                lanesStr = fvValue(fv);
+            }
+            else if (fvField(fv) == "index")
+            {
+                indexStr = fvValue(fv);
+            }
+        }
+        if (lanesStr.empty() || indexStr.empty())
+        {
+            continue;
+        }
+
+        try
+        {
+            uint32_t otherIndex = static_cast<uint32_t>(std::stoul(indexStr));
+            if (otherIndex != index)
+            {
+                continue;
+            }
+
+            auto laneTokens = tokenize(lanesStr, ',');
+            if (laneTokens.empty())
+            {
+                continue;
+            }
+
+            uint32_t otherFirst = std::numeric_limits<uint32_t>::max();
+            for (const auto &tok : laneTokens)
+            {
+                uint32_t lane = static_cast<uint32_t>(std::stoul(tok));
+                if (lane < otherFirst)
+                {
+                    otherFirst = lane;
+                }
+            }
+
+            if (otherFirst < first)
+            {
+                sibling = otherKey;
+                return true;
+            }
+        }
+        catch (const std::exception &)
+        {
+            continue;
+        }
+    }
+
+    return false;
+}
+
+/*
+ * When breakout children arrive across separate APPL_DB batches (e.g.
+ * Ethernet10 arrives before Ethernet8 has been published), taskMap does not
+ * contain the base port yet. If the lowest lane of this front-panel port is
+ * already known (from init or the replaced port) and no active port holds it
+ * yet (and the base lane was not just refused by the SAI), wait up to
+ * m_portCreationBaseLaneGrace for the base port to arrive. This applies on all
+ * platforms; on platforms without TD3's restriction it only adds a delay in the
+ * unusual case where a higher-lane child is configured without its base lane.
+ */
+bool PortsOrch::isWaitingForBaseLane(const PortConfig &pCfg, uint32_t &baseLane) const
+{
+    if (!pCfg.index.is_set || pCfg.lanes.value.empty())
+    {
+        return false;
+    }
+
+    if (m_portIndexBaseLaneFailed.count(pCfg.index.value) > 0)
+    {
+        return false;
+    }
+
+    auto idxIt = m_portIndexFirstLane.find(pCfg.index.value);
+    if (idxIt == m_portIndexFirstLane.end())
+    {
+        return false;
+    }
+
+    const uint32_t first = *pCfg.lanes.value.begin();
+    if (first <= idxIt->second)
+    {
+        return false;
+    }
+
+    if (hasActiveLane(idxIt->second))
+    {
+        return false;
+    }
+
+    baseLane = idxIt->second;
+    return true;
+}
+
 void PortsOrch::doSendToIngressPortTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
@@ -4934,6 +5104,11 @@ bool PortsOrch::addPortWithRetry(Consumer &consumer, SyncMap::iterator &it, cons
 
     if (addPortBulk(portsToAddList, addedPorts, &failedPorts))
     {
+        if (pCfg.index.is_set)
+        {
+            m_portIndexBaseLaneFailed.erase(pCfg.index.value);
+        }
+        m_portCreationDeferredSince.erase(pCfg.key);
         initPortsBulk(addedPorts);
         return true;
     }
@@ -4955,9 +5130,19 @@ bool PortsOrch::addPortWithRetry(Consumer &consumer, SyncMap::iterator &it, cons
     // Its netdev will never appear: tell portsyncd not to hold PortInitDone for it
     m_portStateTable.hset(pCfg.key, "create_status", "failed");
 
+    if (pCfg.index.is_set && !pCfg.lanes.value.empty())
+    {
+        auto idxIt = m_portIndexFirstLane.find(pCfg.index.value);
+        if (idxIt != m_portIndexFirstLane.end() && *pCfg.lanes.value.begin() <= idxIt->second)
+        {
+            m_portIndexBaseLaneFailed.insert(pCfg.index.value);
+        }
+    }
+
     removePortFromLanesMap(pCfg.key);
     m_portConfigMap.erase(pCfg.key);
     m_pendingPortSet.erase(pCfg.key);
+    m_portCreationDeferredSince.erase(pCfg.key);
     it = consumer.m_toSync.erase(it);
     return false;
 }
@@ -4970,6 +5155,8 @@ void PortsOrch::doPortTask(Consumer &consumer)
     auto it = taskMap.begin();
     bool portRemovalDeferred = false;
     bool portRemoved = false;
+    bool portCreationDeferred = false;
+    bool portCreationProgressed = false;
 
     while (it != taskMap.end())
     {
@@ -5077,7 +5264,9 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     // allPortsReady() false and block every other port.
                     SWSS_LOG_ERROR("Failed to parse configuration for port %s, skipping it", key.c_str());
                     m_pendingPortSet.erase(key);
+                    m_portCreationDeferredSince.erase(key);
                     it = taskMap.erase(it);
+                    portCreationProgressed = true;
                     continue;
                 }
 
@@ -5085,12 +5274,15 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 {
                     SWSS_LOG_ERROR("Invalid configuration for port %s, skipping it", key.c_str());
                     m_pendingPortSet.erase(key);
+                    m_portCreationDeferredSince.erase(key);
                     it = taskMap.erase(it);
+                    portCreationProgressed = true;
                     continue;
                 }
 
                 /* Collect information about all received ports */
                 m_lanesAliasSpeedMap[pCfg.lanes.value] = pCfg;
+                recordPortIndexFirstLane(pCfg);
             }
             else
             {
@@ -5201,10 +5393,56 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 // Add and initialize the port
                 if (!portExists)
                 {
-                    if (!addPortWithRetry(consumer, it, pCfg))
+                    string lowerSibling;
+                    uint32_t baseLane = 0;
+                    if (getPendingLowerLaneSibling(taskMap, pCfg, lowerSibling))
                     {
+                        SWSS_LOG_NOTICE("Deferring creation of port %s until %s (same front-panel port, lower lanes) is created",
+                                        key.c_str(), lowerSibling.c_str());
+                        portCreationDeferred = true;
+                        while (it != taskMap.end() && it->first == key)
+                        {
+                            it++;
+                        }
                         continue;
                     }
+                    else if (isWaitingForBaseLane(pCfg, baseLane))
+                    {
+                        const auto now = std::chrono::steady_clock::now();
+                        auto deferral = m_portCreationDeferredSince.emplace(key, now);
+                        if (now - deferral.first->second < m_portCreationBaseLaneGrace)
+                        {
+                            if (deferral.second)
+                            {
+                                SWSS_LOG_NOTICE("Deferring creation of port %s until first lane %u of front-panel port %u is active",
+                                                key.c_str(), baseLane, pCfg.index.value);
+                            }
+                            portCreationDeferred = true;
+                            while (it != taskMap.end() && it->first == key)
+                            {
+                                it++;
+                            }
+                            continue;
+                        }
+
+                        SWSS_LOG_WARN("Port %s still waiting for first lane %u of front-panel port %u after %lld ms, attempting create anyway",
+                                      key.c_str(), baseLane, pCfg.index.value,
+                                      static_cast<long long>(m_portCreationBaseLaneGrace.count()));
+                    }
+
+                    m_portCreationDeferredSince.erase(key);
+
+                    const size_t beforeSize = taskMap.size();
+                    if (!addPortWithRetry(consumer, it, pCfg))
+                    {
+                        if (taskMap.size() < beforeSize)
+                        {
+                            // A refused base port was dropped: re-run so waiting siblings can proceed
+                            portCreationProgressed = true;
+                        }
+                        continue;
+                    }
+                    portCreationProgressed = true;
                 }
             }
             else
@@ -6079,7 +6317,17 @@ void PortsOrch::doPortTask(Consumer &consumer)
             Port p;
             if (!getPort(pCfg.key, p))
             {
-                SWSS_LOG_ERROR("Failed to remove port: alias %s doesn't exist", pCfg.key.c_str());
+                if (m_portCreationDeferredSince.erase(pCfg.key) > 0)
+                {
+                    SWSS_LOG_NOTICE("Cancelled deferred creation of port %s", pCfg.key.c_str());
+                    removePortFromLanesMap(pCfg.key);
+                    m_pendingPortSet.erase(pCfg.key);
+                    portCreationProgressed = true;
+                }
+                else
+                {
+                    SWSS_LOG_ERROR("Failed to remove port: alias %s doesn't exist", pCfg.key.c_str());
+                }
                 m_portStateTable.hdel(pCfg.key, "create_status");
                 m_portConfigMap.erase(pCfg.key);
                 m_portRemovalDeferred.erase(pCfg.key);
@@ -6215,11 +6463,21 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 it++;
                 continue;
             }
+            set<uint32_t> removedLanes;
+            if (getPortLanes(port_id, removedLanes))
+            {
+                auto laneCfg = m_lanesAliasSpeedMap.find(removedLanes);
+                if (laneCfg != m_lanesAliasSpeedMap.end() && laneCfg->second.index.is_set)
+                {
+                    m_portIndexBaseLaneFailed.erase(laneCfg->second.index.value);
+                }
+            }
             removePortFromLanesMap(alias);
             removePortFromPortListMap(port_id);
 
             /* Delete port from port list */
             m_portConfigMap.erase(alias);
+            m_portCreationDeferredSince.erase(alias);
             m_portList.erase(alias);
             saiOidToAlias.erase(port_id);
 
@@ -6235,10 +6493,11 @@ void PortsOrch::doPortTask(Consumer &consumer)
     }
 
     /*
-     * A port removal deferred for a sibling that has been removed since can go
-     * now. Each pass removes at least one port, so this ends.
+     * A port removal or creation deferred for a sibling that has progressed
+     * since can go now. Each pass removes, creates, or drops at least one
+     * port, so this ends.
      */
-    if (portRemovalDeferred && portRemoved)
+    if ((portRemovalDeferred && portRemoved) || (portCreationDeferred && portCreationProgressed))
     {
         doPortTask(consumer);
     }
