@@ -458,6 +458,7 @@ private:
     std::chrono::milliseconds m_portRemovalSiblingReportAfter = std::chrono::milliseconds(5000);
     void removeDefaultVlanMembers();
     void removeDefaultBridgePorts();
+    void cleanDefaultVlanAndBridgeForPorts(const std::vector<sai_object_id_t> &port_ids);
 
     bool initializePorts(std::vector<Port>& ports);
     void initializePriorityGroupsBulk(std::vector<Port>& ports);

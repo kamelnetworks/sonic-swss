@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <iostream>
+#include <iterator>
 #include <vector>
 #include <unordered_map>
 #include <utility>
@@ -33,6 +34,7 @@ extern L2NhgOrch*       gL2NhgOrch;
 extern FdbOrch*         gFdbOrch;
 
 const int FdbOrch::fdborch_pri = 20;
+constexpr size_t FdbOrch::MAX_UNMAPPED_BP_LOG_ENTRIES;
 
 FdbOrch::FdbOrch(DBConnector* applDbConnector, vector<table_name_with_pri_t> appFdbTables,
     TableConnector stateDbFdbConnector, TableConnector stateDbMclagFdbConnector, PortsOrch *port,
@@ -405,6 +407,57 @@ void FdbOrch::handleSyncdFlushNotif(const sai_object_id_t& bv_id,
     }
 }
 
+bool FdbOrch::shouldLogUnmappedBridgePortError(sai_object_id_t bridge_port_id, uint64_t &suppressed)
+{
+    const auto now = m_steadyClockNow();
+    auto it = m_unmappedBpLogState.find(bridge_port_id);
+    if (it != m_unmappedBpLogState.end())
+    {
+        if (now - it->second.last_logged < m_unmappedBpLogInterval)
+        {
+            it->second.suppressed++;
+            suppressed = 0;
+            return false;
+        }
+        suppressed = it->second.suppressed;
+        it->second.last_logged = now;
+        it->second.suppressed = 0;
+        return true;
+    }
+
+    if (m_unmappedBpLogState.size() >= MAX_UNMAPPED_BP_LOG_ENTRIES)
+    {
+        for (auto prune_it = m_unmappedBpLogState.begin(); prune_it != m_unmappedBpLogState.end(); )
+        {
+            if (now - prune_it->second.last_logged >= m_unmappedBpLogInterval)
+            {
+                prune_it = m_unmappedBpLogState.erase(prune_it);
+            }
+            else
+            {
+                ++prune_it;
+            }
+        }
+    }
+
+    if (m_unmappedBpLogState.size() >= MAX_UNMAPPED_BP_LOG_ENTRIES)
+    {
+        auto oldest = m_unmappedBpLogState.begin();
+        for (auto scan_it = std::next(oldest); scan_it != m_unmappedBpLogState.end(); ++scan_it)
+        {
+            if (scan_it->second.last_logged < oldest->second.last_logged)
+            {
+                oldest = scan_it;
+            }
+        }
+        m_unmappedBpLogState.erase(oldest);
+    }
+
+    m_unmappedBpLogState.emplace(bridge_port_id, UnmappedBpLogState{now, 0});
+    suppressed = 0;
+    return true;
+}
+
 void FdbOrch::update(sai_fdb_event_t        type,
                      const sai_fdb_entry_t* entry,
                      sai_object_id_t        bridge_port_id,
@@ -435,9 +488,74 @@ void FdbOrch::update(sai_fdb_event_t        type,
             */
             SWSS_LOG_INFO("Flush event: Failed to get port by bridge port ID 0x%" PRIx64 ".",
                         bridge_port_id);
+        } else if (type == SAI_FDB_EVENT_AGED) {
+            /* The SAI may also report each entry flushed before the bridge port
+               removal as aged, and that event can arrive after the bridge port is
+               gone. Clear a learned entry that still waits for that flush, as the
+               flush event would; there is nothing to do if it is already gone.
+            */
+            auto existing_entry = m_entries.find(update.entry);
+            if (existing_entry == m_entries.end())
+            {
+                SWSS_LOG_INFO("Age event: mac %s in bv_id 0x%" PRIx64 " already removed, bridge port ID 0x%" PRIx64 " is gone.",
+                              update.entry.mac.to_string().c_str(), entry->bv_id, bridge_port_id);
+                return;
+            }
+            if (existing_entry->second.bridge_port_id == bridge_port_id &&
+                existing_entry->second.is_flush_pending &&
+                existing_entry->second.origin == FDB_ORIGIN_LEARN &&
+                existing_entry->second.type == "dynamic")
+            {
+                SWSS_LOG_NOTICE("Age event: clearing flushed mac %s in bv_id 0x%" PRIx64 " of removed bridge port ID 0x%" PRIx64 ".",
+                                update.entry.mac.to_string().c_str(), entry->bv_id, bridge_port_id);
+                clearFdbEntry(existing_entry->first, existing_entry->second);
+                return;
+            }
+            Port stored_port;
+            if (existing_entry->second.bridge_port_id != bridge_port_id &&
+                m_portsOrch->getPortByBridgePortId(existing_entry->second.bridge_port_id, stored_port))
+            {
+                /* The entry is on another bridge port that still exists: the event is stale */
+                SWSS_LOG_INFO("Age event: stale event for mac %s in bv_id 0x%" PRIx64 " on removed bridge port ID 0x%" PRIx64 ", stored on bridge port ID 0x%" PRIx64 ".",
+                              update.entry.mac.to_string().c_str(), entry->bv_id, bridge_port_id, existing_entry->second.bridge_port_id);
+                return;
+            }
+            uint64_t suppressed = 0;
+            if (shouldLogUnmappedBridgePortError(bridge_port_id, suppressed))
+            {
+                if (suppressed > 0)
+                {
+                    SWSS_LOG_ERROR("Failed to get port by bridge port ID 0x%" PRIx64
+                                   " for age event of mac %s, stored on bridge port ID 0x%" PRIx64
+                                   " (suppressed %" PRIu64 " similar events).",
+                                   bridge_port_id, update.entry.mac.to_string().c_str(),
+                                   existing_entry->second.bridge_port_id, suppressed);
+                }
+                else
+                {
+                    SWSS_LOG_ERROR("Failed to get port by bridge port ID 0x%" PRIx64
+                                   " for age event of mac %s, stored on bridge port ID 0x%" PRIx64 ".",
+                                   bridge_port_id, update.entry.mac.to_string().c_str(),
+                                   existing_entry->second.bridge_port_id);
+                }
+            }
+            return;
         } else {
-            SWSS_LOG_ERROR("Failed to get port by bridge port ID 0x%" PRIx64 ".",
-                        bridge_port_id);
+            uint64_t suppressed = 0;
+            if (shouldLogUnmappedBridgePortError(bridge_port_id, suppressed))
+            {
+                if (suppressed > 0)
+                {
+                    SWSS_LOG_ERROR("Failed to get port by bridge port ID 0x%" PRIx64
+                                   " (suppressed %" PRIu64 " similar events).",
+                                   bridge_port_id, suppressed);
+                }
+                else
+                {
+                    SWSS_LOG_ERROR("Failed to get port by bridge port ID 0x%" PRIx64 ".",
+                                   bridge_port_id);
+                }
+            }
             return;
         }
     }
