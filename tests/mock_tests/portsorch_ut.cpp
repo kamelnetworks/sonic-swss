@@ -23,6 +23,8 @@
 #include <netlink/route/link.h>
 #undef private
 
+#include <algorithm>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -2230,6 +2232,457 @@ namespace portsorch_test
 
         ASSERT_TRUE(gPortsOrch->getPort("Ethernet100", p));
         EXPECT_NE(p.m_port_id, SAI_NULL_OBJECT_ID);
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    /*
+     * Emulates Broadcom TD3 SAI create-side macro restriction
+     * ("1st lane of PM cannot be inactive"): refuses creating any higher-lane
+     * child of the watched macro with SAI_STATUS_INVALID_PARAMETER (-5) while
+     * the macro's first lane has not been created yet.
+     */
+    std::set<uint32_t> _ut_macro_create_lanes;
+    uint32_t _ut_macro_create_base_lane = 0;
+    bool _ut_macro_base_lane_active = false;
+    bool _ut_macro_create_violated = false;
+    std::vector<uint32_t> _ut_created_first_lanes;
+
+    sai_status_t _ut_stub_sai_create_ports_macro(
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t object_count,
+        _In_ const uint32_t *attr_count,
+        _In_ const sai_attribute_t **attr_list,
+        _In_ sai_bulk_op_error_mode_t mode,
+        _Out_ sai_object_id_t *object_id,
+        _Out_ sai_status_t *object_statuses)
+    {
+        for (uint32_t i = 0; i < object_count; i++)
+        {
+            uint32_t firstLane = std::numeric_limits<uint32_t>::max();
+            bool inMacro = false;
+            bool hasBase = false;
+            for (uint32_t a = 0; a < attr_count[i]; a++)
+            {
+                if (attr_list[i][a].id == SAI_PORT_ATTR_HW_LANE_LIST)
+                {
+                    for (uint32_t l = 0; l < attr_list[i][a].value.u32list.count; l++)
+                    {
+                        uint32_t lane = attr_list[i][a].value.u32list.list[l];
+                        if (lane < firstLane)
+                        {
+                            firstLane = lane;
+                        }
+                        if (_ut_macro_create_lanes.count(lane) > 0)
+                        {
+                            inMacro = true;
+                        }
+                        if (lane == _ut_macro_create_base_lane)
+                        {
+                            hasBase = true;
+                        }
+                    }
+                }
+            }
+
+            if (inMacro && !hasBase && !_ut_macro_base_lane_active)
+            {
+                _ut_macro_create_violated = true;
+                object_id[i] = SAI_NULL_OBJECT_ID;
+                object_statuses[i] = SAI_STATUS_INVALID_PARAMETER;
+                return SAI_STATUS_INVALID_PARAMETER;
+            }
+        }
+
+        auto status = pold_sai_port_api->create_ports(
+            switch_id, object_count, attr_count, attr_list, mode, object_id, object_statuses);
+
+        for (uint32_t i = 0; i < object_count; i++)
+        {
+            if (object_statuses[i] != SAI_STATUS_SUCCESS)
+            {
+                continue;
+            }
+            uint32_t firstLane = std::numeric_limits<uint32_t>::max();
+            bool inMacro = false;
+            for (uint32_t a = 0; a < attr_count[i]; a++)
+            {
+                if (attr_list[i][a].id == SAI_PORT_ATTR_HW_LANE_LIST)
+                {
+                    for (uint32_t l = 0; l < attr_list[i][a].value.u32list.count; l++)
+                    {
+                        uint32_t lane = attr_list[i][a].value.u32list.list[l];
+                        if (lane < firstLane)
+                        {
+                            firstLane = lane;
+                        }
+                        if (_ut_macro_create_lanes.count(lane) > 0)
+                        {
+                            inMacro = true;
+                        }
+                        if (lane == _ut_macro_create_base_lane)
+                        {
+                            _ut_macro_base_lane_active = true;
+                        }
+                    }
+                }
+            }
+            if (inMacro && firstLane != std::numeric_limits<uint32_t>::max())
+            {
+                _ut_created_first_lanes.push_back(firstLane);
+            }
+        }
+
+        return status;
+    }
+
+    /*
+     * DPB on TD3 (kamelnetworks/sonic-buildimage#233): merging back to 4-way
+     * on a port whose child aliases span digit lengths (like Ethernet8..11 on
+     * hardware, or Ethernet98..101 here to avoid colliding with defaultPortList's
+     * Ethernet0..31) puts the upper lanes (Ethernet100/101) ahead of the base
+     * lane (Ethernet98/99) in Consumer::m_toSync (lexicographical key order),
+     * and portmgrd can even publish them in an earlier APPL_DB batch.
+     * Broadcom TD3 SAI refuses creating lanes 3-4 while the PM's 1st lane is
+     * inactive. PortsOrch must create breakout children lowest lane first both
+     * within a single batch and across separate out-of-order batches.
+     */
+    TEST_F(PortsOrchTest, PortBreakoutChildrenCreatedLowestLaneFirst)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+
+        auto delPorts = [&](const vector<string> &aliases) {
+            std::deque<KeyOpFieldsValuesTuple> delEntries;
+            for (const auto &alias : aliases)
+            {
+                delEntries.push_back({ alias, DEL_COMMAND, { } });
+            }
+            consumer->addToSync(delEntries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        };
+
+        for (const auto &it : defaultPortList)
+        {
+            auto fvs = it.second;
+            if (it.first == "Ethernet0")
+            {
+                fvs.push_back({ "index", "1" });
+            }
+            portTable.set(it.first, fvs);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(defaultPortList.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        string parentLanes;
+        for (const auto &fv : defaultPortList.at("Ethernet0"))
+        {
+            if (fvField(fv) == "lanes")
+            {
+                parentLanes = fvValue(fv);
+            }
+        }
+        vector<string> lanes = tokenize(parentLanes, ',');
+        ASSERT_EQ(lanes.size(), 4u);
+
+        vector<uint32_t> expectedLanes;
+        _ut_macro_create_lanes.clear();
+        for (const auto &l : lanes)
+        {
+            uint32_t laneNum = static_cast<uint32_t>(std::stoul(l));
+            expectedLanes.push_back(laneNum);
+            _ut_macro_create_lanes.insert(laneNum);
+        }
+        std::sort(expectedLanes.begin(), expectedLanes.end());
+        _ut_macro_create_base_lane = expectedLanes.front();
+
+        // Names deliberately span 2-digit and 3-digit numbers so SyncMap sorts
+        // Ethernet100 and Ethernet101 before Ethernet98 and Ethernet99.
+        const vector<string> children = { "Ethernet98", "Ethernet99", "Ethernet100", "Ethernet101" };
+
+        // Delete 1x100G Ethernet0 first (as DPB does before writing the 4 children).
+        delPorts({ "Ethernet0" });
+        Port p;
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet0", p));
+
+        auto makeChildEntry = [&](size_t idx) -> KeyOpFieldsValuesTuple {
+            return { children[idx], SET_COMMAND, {
+                { "lanes", to_string(expectedLanes[idx]) },
+                { "index", "1" },
+                { "speed", "1000" },
+                { "mtu", "6000" },
+                { "admin_status", "up" }
+            } };
+        };
+
+        // Part 1: all 4 children arrive in one batch (m_toSync iterates Ethernet100, 101, 98, 99).
+        _ut_macro_base_lane_active = false;
+        _ut_macro_create_violated = false;
+        _ut_created_first_lanes.clear();
+        _hook_sai_port_api();
+        ut_sai_port_api.create_ports = _ut_stub_sai_create_ports_macro;
+
+        std::deque<KeyOpFieldsValuesTuple> entries = {
+            makeChildEntry(2), makeChildEntry(3), makeChildEntry(0), makeChildEntry(1)
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        EXPECT_FALSE(_ut_macro_create_violated);
+        EXPECT_EQ(_ut_created_first_lanes, expectedLanes);
+        for (const auto &alias : children)
+        {
+            EXPECT_TRUE(gPortsOrch->getPort(alias, p)) << alias << " was not created";
+        }
+
+        // Part 2: cross-batch out-of-order arrival (Ethernet100, then 101, then 99, then 98).
+        _unhook_sai_port_api();
+        delPorts(children);
+        for (const auto &alias : children)
+        {
+            ASSERT_FALSE(gPortsOrch->getPort(alias, p)) << alias;
+        }
+
+        _ut_macro_base_lane_active = false;
+        _ut_macro_create_violated = false;
+        _ut_created_first_lanes.clear();
+        _hook_sai_port_api();
+        ut_sai_port_api.create_ports = _ut_stub_sai_create_ports_macro;
+
+        for (size_t idx : { 2u, 3u, 1u })
+        {
+            entries = { makeChildEntry(idx) };
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+            EXPECT_FALSE(_ut_macro_create_violated);
+            EXPECT_TRUE(_ut_created_first_lanes.empty()) << children[idx] << " created before base lane";
+            EXPECT_FALSE(gPortsOrch->getPort(children[idx], p));
+        }
+
+        // Base port Ethernet98 arrives last: unblocks all four in ascending lane order.
+        entries = { makeChildEntry(0) };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        _unhook_sai_port_api();
+
+        EXPECT_FALSE(_ut_macro_create_violated);
+        EXPECT_EQ(_ut_created_first_lanes, expectedLanes);
+        EXPECT_TRUE(gPortsOrch->m_portCreationDeferredSince.empty());
+        for (const auto &alias : children)
+        {
+            EXPECT_TRUE(gPortsOrch->getPort(alias, p)) << alias << " was not created";
+        }
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    TEST_F(PortsOrchTest, PortBreakoutDeferredCreateGraceAndCancel)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+
+        auto delPorts = [&](const vector<string> &aliases) {
+            std::deque<KeyOpFieldsValuesTuple> delEntries;
+            for (const auto &alias : aliases)
+            {
+                delEntries.push_back({ alias, DEL_COMMAND, { } });
+            }
+            consumer->addToSync(delEntries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        };
+
+        for (const auto &it : defaultPortList)
+        {
+            auto fvs = it.second;
+            if (it.first == "Ethernet0")
+            {
+                fvs.push_back({ "index", "1" });
+            }
+            portTable.set(it.first, fvs);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(defaultPortList.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        string parentLanes;
+        for (const auto &fv : defaultPortList.at("Ethernet0"))
+        {
+            if (fvField(fv) == "lanes")
+            {
+                parentLanes = fvValue(fv);
+            }
+        }
+        vector<string> lanes = tokenize(parentLanes, ',');
+        ASSERT_EQ(lanes.size(), 4u);
+
+        delPorts({ "Ethernet0" });
+        Port p;
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet0", p));
+
+        const auto savedGrace = gPortsOrch->m_portCreationBaseLaneGrace;
+        gPortsOrch->m_portCreationBaseLaneGrace = std::chrono::milliseconds(200);
+
+        // Case 1: DEL arrives for a deferred higher-lane create -> cancels cleanly
+        // and clears m_lanesAliasSpeedMap as well as m_portCreationDeferredSince.
+        std::deque<KeyOpFieldsValuesTuple> entries = {
+            { "Ethernet100", SET_COMMAND, {
+                { "lanes", lanes[2] }, { "index", "1" },
+                { "speed", "1000" }, { "mtu", "6000" }, { "admin_status", "up" }
+            } }
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet100", p));
+        EXPECT_EQ(gPortsOrch->m_portCreationDeferredSince.count("Ethernet100"), 1u);
+
+        delPorts({ "Ethernet100" });
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet100", p));
+        EXPECT_EQ(gPortsOrch->m_portCreationDeferredSince.count("Ethernet100"), 0u);
+        EXPECT_EQ(gPortsOrch->m_lanesAliasSpeedMap.count({ static_cast<uint32_t>(std::stoul(lanes[2])) }), 0u);
+        EXPECT_EQ(consumer->m_toSync.count("Ethernet100"), 0u);
+
+        // Case 2: base lane never arrives -> after grace period, create proceeds.
+        entries = {
+            { "Ethernet100", SET_COMMAND, {
+                { "lanes", lanes[2] }, { "index", "1" },
+                { "speed", "1000" }, { "mtu", "6000" }, { "admin_status", "up" }
+            } }
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet100", p));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        EXPECT_TRUE(gPortsOrch->getPort("Ethernet100", p));
+        EXPECT_EQ(gPortsOrch->m_portCreationDeferredSince.count("Ethernet100"), 0u);
+
+        gPortsOrch->m_portCreationBaseLaneGrace = savedGrace;
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    /*
+     * Interaction between #172 (PR #9 refusal drop) and #233 (lowest-lane-first
+     * creation): when the SAI refuses the base-lane port of a front-panel port,
+     * addPortWithRetry() drops it and marks m_portIndexBaseLaneFailed so any
+     * waiting higher-lane siblings are released immediately instead of waiting
+     * out the 5 s base-lane grace period.
+     */
+    TEST_F(PortsOrchTest, PortBreakoutRefusedBaseLaneReleasesWaitingSiblings)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+
+        auto delPorts = [&](const vector<string> &aliases) {
+            std::deque<KeyOpFieldsValuesTuple> delEntries;
+            for (const auto &alias : aliases)
+            {
+                delEntries.push_back({ alias, DEL_COMMAND, { } });
+            }
+            consumer->addToSync(delEntries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        };
+
+        for (const auto &it : defaultPortList)
+        {
+            auto fvs = it.second;
+            if (it.first == "Ethernet0")
+            {
+                fvs.push_back({ "index", "1" });
+            }
+            portTable.set(it.first, fvs);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(defaultPortList.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        string parentLanes;
+        for (const auto &fv : defaultPortList.at("Ethernet0"))
+        {
+            if (fvField(fv) == "lanes")
+            {
+                parentLanes = fvValue(fv);
+            }
+        }
+        vector<string> lanes = tokenize(parentLanes, ',');
+        ASSERT_EQ(lanes.size(), 4u);
+
+        delPorts({ "Ethernet0" });
+        Port p;
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet0", p));
+
+        // Refuse the base lane (lanes[0]) in 2x50G with Ethernet100 sorting before Ethernet98.
+        _ut_refused_lane = static_cast<uint32_t>(std::stoul(lanes[0]));
+        _ut_refused_creates = 0;
+        _ut_refuse_status = SAI_STATUS_FAILURE;
+        _hook_sai_port_api();
+        ut_sai_port_api.create_ports = _ut_stub_sai_create_ports_refuse_lane;
+
+        // Part 1: same batch. Ethernet100 defers for Ethernet98; Ethernet98 is refused and
+        // dropped by addPortWithRetry(), which releases Ethernet100 immediately in the same doTask().
+        std::deque<KeyOpFieldsValuesTuple> entries = {
+            { "Ethernet100", SET_COMMAND, {
+                { "lanes", lanes[2] + "," + lanes[3] }, { "index", "1" },
+                { "speed", "50000" }, { "admin_status", "up" }
+            } },
+            { "Ethernet98", SET_COMMAND, {
+                { "lanes", lanes[0] + "," + lanes[1] }, { "index", "1" },
+                { "speed", "50000" }, { "admin_status", "up" }
+            } }
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        EXPECT_EQ(_ut_refused_creates, 1u);
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet98", p));
+        EXPECT_EQ(_ut_create_status(m_state_db.get(), "Ethernet98"), "failed");
+        EXPECT_TRUE(gPortsOrch->getPort("Ethernet100", p));
+        EXPECT_TRUE(gPortsOrch->m_portCreationDeferredSince.empty());
+
+        // Part 2: cross-batch. Remove Ethernet100 (which clears m_portIndexBaseLaneFailed),
+        // send Ethernet100 alone (deferred), then send Ethernet98 (refused & dropped) ->
+        // Ethernet100 is released immediately without waiting 5 s.
+        _unhook_sai_port_api();
+        delPorts({ "Ethernet100" });
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet100", p));
+
+        _ut_refused_creates = 0;
+        _hook_sai_port_api();
+        ut_sai_port_api.create_ports = _ut_stub_sai_create_ports_refuse_lane;
+
+        entries = {
+            { "Ethernet100", SET_COMMAND, {
+                { "lanes", lanes[2] + "," + lanes[3] }, { "index", "1" },
+                { "speed", "50000" }, { "admin_status", "up" }
+            } }
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet100", p));
+        EXPECT_EQ(gPortsOrch->m_portCreationDeferredSince.count("Ethernet100"), 1u);
+
+        entries = {
+            { "Ethernet98", SET_COMMAND, {
+                { "lanes", lanes[0] + "," + lanes[1] }, { "index", "1" },
+                { "speed", "50000" }, { "admin_status", "up" }
+            } }
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        _unhook_sai_port_api();
+        _ut_refused_lane = UINT32_MAX;
+
+        EXPECT_EQ(_ut_refused_creates, 1u);
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet98", p));
+        EXPECT_TRUE(gPortsOrch->getPort("Ethernet100", p));
+        EXPECT_TRUE(gPortsOrch->m_portCreationDeferredSince.empty());
 
         cleanupPorts(gPortsOrch);
     }

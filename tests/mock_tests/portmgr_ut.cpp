@@ -342,4 +342,56 @@ namespace portmgr_ut
         EXPECT_FALSE(app_port_table.get("Ethernet0", values));
         EXPECT_EQ(consumer->m_toSync.size(), 0);
     }
+
+    // kamelnetworks/sonic-buildimage#233: breakout children of Ethernet8
+    // (Ethernet8..Ethernet11, index 3) sort lexicographically as Ethernet10,
+    // Ethernet11, Ethernet8, Ethernet9 in Consumer::m_toSync. PortMgr must
+    // publish them lowest first lane first so APPL_DB receives Ethernet8
+    // before Ethernet10/11.
+    TEST_F(PortMgrTest, BreakoutChildrenPublishedLowestLaneFirst)
+    {
+        Table state_port_table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        Table app_port_table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table cfg_port_table(m_config_db.get(), CFG_PORT_TABLE_NAME);
+
+        const vector<pair<string, string>> children = {
+            { "Ethernet8",  "9"  },
+            { "Ethernet9",  "10" },
+            { "Ethernet10", "11" },
+            { "Ethernet11", "12" },
+        };
+
+        for (const auto &c : children)
+        {
+            cfg_port_table.set(c.first, {
+                {"lanes", c.second},
+                {"index", "3"},
+                {"speed", "10000"}
+            });
+            state_port_table.set(c.first, {
+                {"state", "ok"}
+            });
+        }
+
+        mockCallArgs.clear();
+        m_portMgr->addExistingData(&cfg_port_table);
+        m_portMgr->doTask();
+
+        // Each ready port runs two ip commands (mtu + admin_status) in the
+        // exact order PortMgr processes and publishes them.
+        ASSERT_EQ(size_t(8), mockCallArgs.size());
+        EXPECT_NE(mockCallArgs[0].find("\"Ethernet8\""), string::npos) << mockCallArgs[0];
+        EXPECT_NE(mockCallArgs[2].find("\"Ethernet9\""), string::npos) << mockCallArgs[2];
+        EXPECT_NE(mockCallArgs[4].find("\"Ethernet10\""), string::npos) << mockCallArgs[4];
+        EXPECT_NE(mockCallArgs[6].find("\"Ethernet11\""), string::npos) << mockCallArgs[6];
+
+        for (const auto &c : children)
+        {
+            std::vector<FieldValueTuple> values;
+            app_port_table.get(c.first, values);
+            auto lanes_opt = swss::fvsGetValue(values, "lanes", true);
+            ASSERT_TRUE(lanes_opt) << c.first;
+            EXPECT_EQ(c.second, lanes_opt.get());
+        }
+    }
 }
