@@ -1,3 +1,6 @@
+#define protected public
+#include "orch.h"
+#undef protected
 #include "portmgr.h"
 #include "gtest/gtest.h"
 #include "mock_table.h"
@@ -259,5 +262,84 @@ namespace portmgr_ut
         value_opt = swss::fvsGetValue(values, "pt_timestamp_template", true);
         ASSERT_TRUE(value_opt);
         ASSERT_EQ("template2", value_opt.get());
+    }
+
+    /* kamelnetworks/sonic-buildimage#224: DPB deletes a PortChannel member's
+     * PORT row while teammgrd still has its LAG member DEL pending. teammgrd
+     * then restores admin_status/mtu to APPL_DB after portmgrd deleted the
+     * port, so orchagent never removes it. Portmgrd must keep the DEL pending
+     * until teamsyncd has removed the member from APP_LAG_MEMBER_TABLE, and
+     * then remove the row teammgrd re-created. */
+    TEST_F(PortMgrTest, PortDeleteWaitsForLagMemberThenRemovesStaleSet)
+    {
+        Table state_port_table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        Table app_port_table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table cfg_port_table(m_config_db.get(), CFG_PORT_TABLE_NAME);
+        Table app_lag_member_table(m_app_db.get(), APP_LAG_MEMBER_TABLE_NAME);
+
+        cfg_port_table.set("Ethernet0", {
+            {"speed", "100000"},
+            {"index", "1"}
+        });
+        state_port_table.set("Ethernet0", {
+            {"state", "ok"}
+        });
+        m_portMgr->addExistingData(&cfg_port_table);
+        m_portMgr->doTask();
+
+        app_lag_member_table.set("PortChannel0001:Ethernet0", {
+            {"status", "enabled"}
+        });
+        cfg_port_table.del("Ethernet0");
+
+        auto consumer = dynamic_cast<Consumer *>(m_portMgr->getExecutor(CFG_PORT_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({{"Ethernet0", DEL_COMMAND, {}}});
+        m_portMgr->doTask();
+
+        // The member is still in APPL_DB, so the APPL PORT_TABLE DEL is deferred
+        std::vector<FieldValueTuple> values;
+        ASSERT_TRUE(app_port_table.get("Ethernet0", values));
+
+        // teammgrd's removeLagMember() restores the deleted port after the
+        // CONFIG_DB PORT row is gone: this is the stale SET after the DEL.
+        app_port_table.set("Ethernet0", {
+            {"admin_status", "down"},
+            {"mtu", "9100"}
+        });
+
+        // teamsyncd has now removed the member; the deferred DEL must run and
+        // take the stale row with it.
+        app_lag_member_table.del("PortChannel0001:Ethernet0");
+        m_portMgr->doTask();
+        EXPECT_FALSE(app_port_table.get("Ethernet0", values));
+        EXPECT_EQ(consumer->m_toSync.size(), 0);
+    }
+
+    TEST_F(PortMgrTest, PortDeleteSucceedsWhenNotPartOfLag)
+    {
+        Table state_port_table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        Table app_port_table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table cfg_port_table(m_config_db.get(), CFG_PORT_TABLE_NAME);
+
+        cfg_port_table.set("Ethernet0", {
+            {"speed", "100000"},
+            {"index", "1"}
+        });
+        state_port_table.set("Ethernet0", {
+            {"state", "ok"}
+        });
+        m_portMgr->addExistingData(&cfg_port_table);
+        m_portMgr->doTask();
+        cfg_port_table.del("Ethernet0");
+
+        auto consumer = dynamic_cast<Consumer *>(m_portMgr->getExecutor(CFG_PORT_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({{"Ethernet0", DEL_COMMAND, {}}});
+        m_portMgr->doTask();
+
+        std::vector<FieldValueTuple> values;
+        EXPECT_FALSE(app_port_table.get("Ethernet0", values));
+        EXPECT_EQ(consumer->m_toSync.size(), 0);
     }
 }

@@ -1068,7 +1068,18 @@ bool TeamMgr::restoreLagMemberAttributes(const string &member)
     stringstream cmd;
     string res;
     vector<FieldValueTuple> fvs;
-    m_cfgPortTable.get(member, fvs);
+    if (!m_cfgPortTable.get(member, fvs))
+    {
+        /* DPB deletes the member's CONFIG_DB PORT row in the same transaction
+         * as PORTCHANNEL_MEMBER. Publishing the defaults here would re-create
+         * an APPL_DB PORT_TABLE row after portmgrd deleted it, so orchagent
+         * would keep the port and the next breakout of these lanes would be
+         * refused. The port is going away; there is nothing to restore.
+         */
+        SWSS_LOG_NOTICE("Port %s is no longer in CONFIG_DB, not restoring its attributes",
+                        member.c_str());
+        return true;
+    }
 
     // Re-configure port MTU and admin status (by default 9100 and up)
     string admin_status = DEFAULT_ADMIN_STATUS_STR;
