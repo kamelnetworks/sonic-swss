@@ -8,12 +8,19 @@ namespace sflowmgr_ut
     using namespace swss;
     using namespace std;
 
+    class TestSflowMgr : public SflowMgr
+    {
+    public:
+        using SflowMgr::SflowMgr;
+        using Orch::getExecutor;
+    };
+
     struct SflowMgrTest : public ::testing::Test
     {
         shared_ptr<swss::DBConnector> m_app_db;
         shared_ptr<swss::DBConnector> m_config_db;
         shared_ptr<swss::DBConnector> m_state_db;
-        shared_ptr<SflowMgr> m_sflowMgr;
+        shared_ptr<TestSflowMgr> m_sflowMgr;
         SflowMgrTest()
         {
             m_app_db = make_shared<swss::DBConnector>(
@@ -38,7 +45,7 @@ namespace sflowmgr_ut
                 conf_sflow_table,
                 conf_sflow_session_table
             };
-            m_sflowMgr.reset(new SflowMgr(m_app_db.get(), sflow_tables));
+            m_sflowMgr = make_shared<TestSflowMgr>(m_config_db.get(), m_app_db.get(), sflow_tables);
         }
 
         void enableSflow()
@@ -69,6 +76,15 @@ namespace sflowmgr_ut
             m_sflowMgr->doTask();
         }
 
+        void deleteCfgRow(const string &table, const string &alias)
+        {
+            Table(m_config_db.get(), table).del(alias);
+            auto *consumer = dynamic_cast<Consumer *>(m_sflowMgr->getExecutor(table));
+            ASSERT_NE(consumer, nullptr);
+            consumer->addToSync({{alias, DEL_COMMAND, {}}});
+            m_sflowMgr->doTask();
+        }
+
         void cfgSflowSessionAll(bool status)
         {
             Table cfg_sflow_table(m_config_db.get(), CFG_SFLOW_SESSION_TABLE_NAME);
@@ -79,14 +95,26 @@ namespace sflowmgr_ut
             m_sflowMgr->doTask();
         }
 
-        void cfgPortSpeed(string alias, string speed)
+        void cfgPort(string alias, const vector<FieldValueTuple> &values)
         {
             Table cfg_port_table(m_config_db.get(), CFG_PORT_TABLE_NAME);
-            cfg_port_table.set(alias, {
-                {"speed", speed}
-            });
+            cfg_port_table.set(alias, values);
             m_sflowMgr->addExistingData(&cfg_port_table);
             m_sflowMgr->doTask();
+        }
+
+        void cfgPortSpeed(string alias, string speed)
+        {
+            cfgPort(alias, {
+                {"speed", speed}
+            });
+        }
+
+        bool hasSflowSession(string alias)
+        {
+            Table appl_sflow_table(m_app_db.get(), APP_SFLOW_SESSION_TABLE_NAME);
+            std::vector<FieldValueTuple> values;
+            return appl_sflow_table.get(alias, values) && !values.empty();
         }
 
         void statePortSpeed(string alias, string speed)
@@ -141,6 +169,134 @@ namespace sflowmgr_ut
             return "down";
         }
     };
+
+    TEST_F(SflowMgrTest, SessionDeleteDoesNotRestoreRemovedPort)
+    {
+        enableSflow();
+        cfgPortSpeed("Ethernet0", "100000");
+        cfgSflowSession("Ethernet0", true, "5000", "tx");
+        ASSERT_EQ(getSflowSampleRate("Ethernet0"), "5000");
+
+        // CONFIG_DB already reflects port removal, but the PORT consumer
+        // has not received its event yet.
+        Table(m_config_db.get(), CFG_PORT_TABLE_NAME).del("Ethernet0");
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "");
+
+        deleteCfgRow(CFG_PORT_TABLE_NAME, "Ethernet0");
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "");
+
+        cfgPortSpeed("Ethernet0", "25000");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "25000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+    }
+
+    TEST_F(SflowMgrTest, PortDeleteBeforeSessionDeleteDoesNotRestoreOldSession)
+    {
+        enableSflow();
+        cfgPortSpeed("Ethernet0", "100000");
+        cfgSflowSession("Ethernet0", true, "5000", "tx");
+        ASSERT_EQ(getSflowSampleRate("Ethernet0"), "5000");
+
+        // PORT removal is handled before the SFLOW_SESSION deletion.
+        deleteCfgRow(CFG_PORT_TABLE_NAME, "Ethernet0");
+        EXPECT_FALSE(hasSflowSession("Ethernet0"));
+
+        // The later session deletion must not recreate the old-speed row.
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+        EXPECT_FALSE(hasSflowSession("Ethernet0"));
+
+        // A replacement under the alias gets the new default session.
+        cfgPortSpeed("Ethernet0", "25000");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "25000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+        EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
+    }
+
+    TEST_F(SflowMgrTest, PortDeleteRemovesGlobalDefaultSession)
+    {
+        enableSflow();
+        cfgPortSpeed("Ethernet0", "100000");
+        ASSERT_EQ(getSflowSampleRate("Ethernet0"), "100000");
+
+        // No per-port SFLOW_SESSION row: the session comes from the global
+        // default. Removing the port must remove it without restoring it.
+        deleteCfgRow(CFG_PORT_TABLE_NAME, "Ethernet0");
+        EXPECT_FALSE(hasSflowSession("Ethernet0"));
+
+        cfgPortSpeed("Ethernet0", "25000");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "25000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+        EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
+    }
+
+    TEST_F(SflowMgrTest, SessionDeleteRestoresDefaultForExistingPort)
+    {
+        enableSflow();
+        cfgPortSpeed("Ethernet0", "100000");
+        cfgSflowSession("Ethernet0", false, "5000", "tx");
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "100000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+        EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
+    }
+
+    TEST_F(SflowMgrTest, SessionDeleteDoesNotRestoreReplacementPortWithOldSpeed)
+    {
+        enableSflow();
+        cfgPortSpeed("Ethernet0", "100000");
+        statePortSpeed("Ethernet0", "50000");
+        cfgSflowSession("Ethernet0", true, "5000", "tx");
+        ASSERT_EQ(getSflowSampleRate("Ethernet0"), "5000");
+
+        // CONFIG_DB already holds the replacement under the old alias, but the
+        // PORT consumer has not delivered it to sflowmgrd yet.
+        Table(m_config_db.get(), CFG_PORT_TABLE_NAME).set("Ethernet0", {
+            {"speed", "25000"}
+        });
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+
+        // Do not republish a session from the cached old cfg or oper speed.
+        EXPECT_FALSE(hasSflowSession("Ethernet0"));
+
+        // A stale STATE_DB speed for the removed port must not revive it.
+        statePortSpeed("Ethernet0", "50000");
+        EXPECT_FALSE(hasSflowSession("Ethernet0"));
+
+        // The replacement PORT event publishes the new default.
+        cfgPortSpeed("Ethernet0", "25000");
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "25000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+        EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
+    }
+
+    TEST_F(SflowMgrTest, SessionDeleteDoesNotRestoreReplacementPortWithNewLanes)
+    {
+        enableSflow();
+        cfgPort("Ethernet0", {
+            {"speed", "100000"},
+            {"lanes", "0,1,2,3"}
+        });
+        cfgSflowSession("Ethernet0", true, "5000", "tx");
+
+        // Same speed, different lanes: a breakout replaced the port under the
+        // same alias while the PORT event is still pending.
+        Table(m_config_db.get(), CFG_PORT_TABLE_NAME).set("Ethernet0", {
+            {"speed", "100000"},
+            {"lanes", "4,5,6,7"}
+        });
+        deleteCfgRow(CFG_SFLOW_SESSION_TABLE_NAME, "Ethernet0");
+        EXPECT_FALSE(hasSflowSession("Ethernet0"));
+
+        cfgPort("Ethernet0", {
+            {"speed", "100000"},
+            {"lanes", "4,5,6,7"}
+        });
+        EXPECT_EQ(getSflowSampleRate("Ethernet0"), "100000");
+        EXPECT_EQ(getSflowSampleDir("Ethernet0"), "rx");
+        EXPECT_EQ(getSflowAdminStatus("Ethernet0"), "up");
+    }
 
     TEST_F(SflowMgrTest, test_RateConfiguration)
     {
