@@ -4662,6 +4662,46 @@ void PortsOrch::cleanPortTable(const vector<string>& keys)
     }
 }
 
+/*
+ * Keep APPL_DB PORT_TABLE:PortConfigDone count in step with the actual port
+ * rows in PORT_TABLE when ports are added or removed at runtime (e.g. DPB).
+ * portsyncd writes count once on a cold start; without updating it, a later
+ * warm reboot fails PortsOrch::bake() ("Invalid port table: portCount") and
+ * falls back to wiping the port table. Recomputing from m_portTable keys (the
+ * same set bake() validates) is idempotent across restarts and multiple warm
+ * reboots, and avoids delta drift.
+ */
+void PortsOrch::updatePortConfigDoneCount()
+{
+    SWSS_LOG_ENTER();
+
+    string value;
+    if (!m_portTable->hget("PortConfigDone", "count", value))
+    {
+        return;
+    }
+
+    vector<string> keys;
+    m_portTable->getKeys(keys);
+    size_t count = 0;
+    for (const auto &k : keys)
+    {
+        if (k == "PortConfigDone" || k == "PortInitDone")
+        {
+            continue;
+        }
+        count++;
+    }
+
+    const string newCount = to_string(count);
+    if (newCount != value)
+    {
+        m_portTable->hset("PortConfigDone", "count", newCount);
+        SWSS_LOG_NOTICE("Updated PortConfigDone count from %s to %s",
+                        value.c_str(), newCount.c_str());
+    }
+}
+
 void PortsOrch::removePortFromLanesMap(string alias)
 {
     for (auto it = m_lanesAliasSpeedMap.begin(); it != m_lanesAliasSpeedMap.end(); it++)
@@ -5109,6 +5149,7 @@ bool PortsOrch::addPortWithRetry(Consumer &consumer, SyncMap::iterator &it, cons
         }
         m_portCreationDeferredSince.erase(pCfg.key);
         initPortsBulk(addedPorts);
+        updatePortConfigDoneCount();
         return true;
     }
 
@@ -5143,6 +5184,7 @@ bool PortsOrch::addPortWithRetry(Consumer &consumer, SyncMap::iterator &it, cons
     m_pendingPortSet.erase(pCfg.key);
     m_portCreationDeferredSince.erase(pCfg.key);
     it = consumer.m_toSync.erase(it);
+    updatePortConfigDoneCount();
     return false;
 }
 
@@ -6331,6 +6373,10 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 m_portConfigMap.erase(pCfg.key);
                 m_portRemovalDeferred.erase(pCfg.key);
                 it = taskMap.erase(it);
+                if (getPortConfigState() == PORT_CONFIG_DONE)
+                {
+                    updatePortConfigDoneCount();
+                }
                 continue;
             }
 
@@ -6471,6 +6517,10 @@ void PortsOrch::doPortTask(Consumer &consumer)
             saiOidToAlias.erase(port_id);
 
             SWSS_LOG_NOTICE("Removed port %s", alias.c_str());
+            if (getPortConfigState() == PORT_CONFIG_DONE)
+            {
+                updatePortConfigDoneCount();
+            }
             portRemoved = true;
         }
         else
