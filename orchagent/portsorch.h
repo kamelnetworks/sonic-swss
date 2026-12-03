@@ -446,6 +446,10 @@ private:
     bool getPortLanes(sai_object_id_t port_id, set<uint32_t> &lanes) const;
     bool getHigherLaneSibling(const string &alias, string &sibling) const;
     bool isPortLanesUnchanged(sai_object_id_t port_id, const vector<FieldValueTuple> &fvs) const;
+    void recordPortIndexFirstLane(const PortConfig &pCfg);
+    bool hasActiveLane(uint32_t lane) const;
+    bool getPendingLowerLaneSibling(const SyncMap &taskMap, const PortConfig &pCfg, string &sibling) const;
+    bool isWaitingForBaseLane(const PortConfig &pCfg, uint32_t &baseLane) const;
 
     /* Breakout siblings: removal of a port waits for them, see getHigherLaneSibling() */
     struct PortRemovalDeferral
@@ -456,6 +460,11 @@ private:
     map<string, PortRemovalDeferral> m_portRemovalDeferred;
     /* A removal deferred this long is logged as an error; it is still never forced */
     std::chrono::milliseconds m_portRemovalSiblingReportAfter = std::chrono::milliseconds(5000);
+    /* Breakout siblings: creation waits for lower lanes, see getPendingLowerLaneSibling() */
+    map<uint32_t, uint32_t> m_portIndexFirstLane;
+    unordered_set<uint32_t> m_portIndexBaseLaneFailed;
+    map<string, std::chrono::steady_clock::time_point> m_portCreationDeferredSince;
+    std::chrono::milliseconds m_portCreationBaseLaneGrace = std::chrono::milliseconds(5000);
     void removeDefaultVlanMembers();
     void removeDefaultBridgePorts();
     void cleanDefaultVlanAndBridgeForPorts(const std::vector<sai_object_id_t> &port_ids);
@@ -650,7 +659,9 @@ private:
     auto getPortConfigState() const -> port_config_state_t;
     void setPortConfigState(port_config_state_t value);
 
-    bool addPortBulk(const std::vector<PortConfig> &portList, std::vector<Port>& addedPorts);
+    bool addPortBulk(const std::vector<PortConfig> &portList, std::vector<Port>& addedPorts,
+                     std::map<std::string, task_process_status> *failedPorts = nullptr);
+    bool addPortWithRetry(Consumer &consumer, SyncMap::iterator &it, const PortConfig &pCfg);
     bool removePortBulk(const std::vector<sai_object_id_t> &portList);
 
     /* Prototypes for Path Tracing */

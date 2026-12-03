@@ -6,10 +6,101 @@
 #include "portmgr.h"
 #include "exec.h"
 #include "shellcmd.h"
+#include <limits>
 #include <swss/redisutility.h>
 
 using namespace std;
 using namespace swss;
+
+namespace
+{
+
+bool parsePortIndexAndFirstLane(const vector<FieldValueTuple> &fvs, uint32_t &index, uint32_t &firstLane)
+{
+    string indexStr;
+    string lanesStr;
+    for (const auto &fv : fvs)
+    {
+        if (fvField(fv) == "index")
+        {
+            indexStr = fvValue(fv);
+        }
+        else if (fvField(fv) == "lanes")
+        {
+            lanesStr = fvValue(fv);
+        }
+    }
+
+    if (indexStr.empty() || lanesStr.empty())
+    {
+        return false;
+    }
+
+    try
+    {
+        index = static_cast<uint32_t>(std::stoul(indexStr));
+        auto laneTokens = tokenize(lanesStr, ',');
+        if (laneTokens.empty())
+        {
+            return false;
+        }
+        firstLane = std::numeric_limits<uint32_t>::max();
+        for (const auto &tok : laneTokens)
+        {
+            uint32_t lane = static_cast<uint32_t>(std::stoul(tok));
+            if (lane < firstLane)
+            {
+                firstLane = lane;
+            }
+        }
+        return true;
+    }
+    catch (const std::exception &)
+    {
+        return false;
+    }
+}
+
+/*
+ * Consumer::m_toSync is ordered lexicographically by port alias, so e.g.
+ * Ethernet10 and Ethernet11 sort before Ethernet8 and Ethernet9. Publish new
+ * breakout children of the same front-panel port (same index) lowest first
+ * lane first so APPL_DB receives the port macro's base lane before its higher
+ * siblings.
+ */
+bool hasPendingLowerLaneSet(const SyncMap &taskMap, const std::set<std::string> &configuredPorts,
+                            const string &alias, const KeyOpFieldsValuesTuple &t)
+{
+    uint32_t index = 0;
+    uint32_t firstLane = 0;
+    if (!parsePortIndexAndFirstLane(kfvFieldsValues(t), index, firstLane))
+    {
+        return false;
+    }
+
+    for (const auto &entry : taskMap)
+    {
+        const auto &otherAlias = entry.first;
+        const auto &otherTask = entry.second;
+        if (otherAlias == alias || kfvOp(otherTask) != SET_COMMAND ||
+            configuredPorts.find(otherAlias) != configuredPorts.end())
+        {
+            continue;
+        }
+
+        uint32_t otherIndex = 0;
+        uint32_t otherFirstLane = 0;
+        if (parsePortIndexAndFirstLane(kfvFieldsValues(otherTask), otherIndex, otherFirstLane) &&
+            otherIndex == index && otherFirstLane < firstLane)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+} // namespace
 
 PortMgr::PortMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames) :
         Orch(cfgDb, tableNames),
@@ -148,6 +239,8 @@ void PortMgr::doTask(Consumer &consumer)
     }
 
     auto it = consumer.m_toSync.begin();
+    bool portSetDeferred = false;
+    bool portSetWritten = false;
     while (it != consumer.m_toSync.end())
     {
         KeyOpFieldsValuesTuple t = it->second;
@@ -173,10 +266,21 @@ void PortMgr::doTask(Consumer &consumer)
              */
             if (!configured)
             {
+                if (hasPendingLowerLaneSet(consumer.m_toSync, m_portList, alias, t))
+                {
+                    portSetDeferred = true;
+                    while (it != consumer.m_toSync.end() && it->first == alias)
+                    {
+                        it++;
+                    }
+                    continue;
+                }
+
                 admin_status = DEFAULT_ADMIN_STATUS_STR;
                 mtu = DEFAULT_MTU_STR;
 
                 m_portList.insert(alias);
+                portSetWritten = true;
             }
             else if (!portOk)
             {
@@ -259,6 +363,11 @@ void PortMgr::doTask(Consumer &consumer)
         }
 
         it = consumer.m_toSync.erase(it);
+    }
+
+    if (portSetDeferred && portSetWritten)
+    {
+        doTask(consumer);
     }
 }
 
