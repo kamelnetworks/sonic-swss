@@ -27,6 +27,8 @@ private:
     std::set<std::string> m_vlans;
     std::set<std::string> m_vlanReplay;
     std::set<std::string> m_vlanMemberReplay;
+    /* Saved VLANs with an over-limit mtu, recovered once at startup/replay */
+    std::set<std::string> m_legacyMtuReplay;
     /* VLAN members whose add is deferred because the port is a LAG member */
     std::set<std::string> m_deferredVlanMembers;
     bool replayDone;
