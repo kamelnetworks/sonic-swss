@@ -2687,6 +2687,145 @@ namespace portsorch_test
         cleanupPorts(gPortsOrch);
     }
 
+    /*
+     * kamelnetworks/sonic-buildimage#235: runtime DPB changes the number of
+     * PORT_TABLE rows in APPL_DB after portsyncd wrote PortConfigDone:count at
+     * cold start. PortsOrch must keep PortConfigDone:count in step on runtime
+     * add and remove so a subsequent warm reboot's PortsOrch::bake() succeeds
+     * instead of rejecting and wiping PORT_TABLE.
+     */
+    TEST_F(PortsOrchTest, PortBreakoutUpdatesPortConfigDoneForWarmRestore)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+
+        const size_t initialCount = defaultPortList.size();
+        for (const auto &it : defaultPortList)
+        {
+            auto fvs = it.second;
+            if (it.first == "Ethernet0")
+            {
+                fvs.push_back({ "index", "1" });
+            }
+            portTable.set(it.first, fvs);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(initialCount) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        string countVal;
+        ASSERT_TRUE(portTable.hget("PortConfigDone", "count", countVal));
+        EXPECT_EQ(countVal, to_string(initialCount));
+
+        string parentLanes;
+        for (const auto &fv : defaultPortList.at("Ethernet0"))
+        {
+            if (fvField(fv) == "lanes")
+            {
+                parentLanes = fvValue(fv);
+            }
+        }
+        vector<string> lanes = tokenize(parentLanes, ',');
+        ASSERT_EQ(lanes.size(), 4u);
+
+        // Runtime breakout 1x100G -> 4x25G: delete Ethernet0 (mirroring ConsumerStateTable::pops)
+        portTable.del("Ethernet0");
+        consumer->addToSync({ { "Ethernet0", DEL_COMMAND, { } } });
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet0", p));
+        ASSERT_TRUE(portTable.hget("PortConfigDone", "count", countVal));
+        EXPECT_EQ(countVal, to_string(initialCount - 1));
+
+        // Add 4 child ports
+        const vector<string> children = { "Ethernet98", "Ethernet99", "Ethernet100", "Ethernet101" };
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        for (size_t i = 0; i < children.size(); i++)
+        {
+            vector<FieldValueTuple> fvs = {
+                { "lanes", lanes[i] },
+                { "index", "1" },
+                { "speed", "1000" },
+                { "mtu", "6000" },
+                { "admin_status", "up" }
+            };
+            portTable.set(children[i], fvs);
+            entries.push_back({ children[i], SET_COMMAND, fvs });
+        }
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        for (const auto &alias : children)
+        {
+            ASSERT_TRUE(gPortsOrch->getPort(alias, p)) << alias;
+        }
+        ASSERT_TRUE(portTable.hget("PortConfigDone", "count", countVal));
+        EXPECT_EQ(countVal, to_string(initialCount + 3));
+
+        // Warm-restore validation: PortsOrch::bake() must accept the updated PORT_TABLE
+        EXPECT_TRUE(gPortsOrch->bake());
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vector<string> keys;
+        portTable.getKeys(keys);
+        EXPECT_EQ(keys.size(), initialCount + 3 + 2);
+
+        // Merge back 4x25G -> 1x100G and verify count tracks removals and bake() still passes
+        entries.clear();
+        for (const auto &alias : children)
+        {
+            portTable.del(alias);
+            entries.push_back({ alias, DEL_COMMAND, { } });
+        }
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(portTable.hget("PortConfigDone", "count", countVal));
+        EXPECT_EQ(countVal, to_string(initialCount - 1));
+
+        auto eth0Fvs = defaultPortList.at("Ethernet0");
+        eth0Fvs.push_back({ "index", "1" });
+        portTable.set("Ethernet0", eth0Fvs);
+        consumer->addToSync({ { "Ethernet0", SET_COMMAND, eth0Fvs } });
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        ASSERT_TRUE(portTable.hget("PortConfigDone", "count", countVal));
+        EXPECT_EQ(countVal, to_string(initialCount));
+
+        EXPECT_TRUE(gPortsOrch->bake());
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    TEST_F(PortsOrchTest, PortBakeRejectsStalePortConfigDoneCount)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+
+        const size_t initialCount = defaultPortList.size();
+        for (const auto &it : defaultPortList)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(initialCount) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Corrupt PortConfigDone:count directly: bake() must still detect the mismatch
+        portTable.hset("PortConfigDone", "count", to_string(initialCount - 1));
+        EXPECT_FALSE(gPortsOrch->bake());
+
+        vector<string> keys;
+        portTable.getKeys(keys);
+        EXPECT_TRUE(keys.empty());
+
+        cleanupPorts(gPortsOrch);
+    }
+
     // Verifies certain port attributes are configured for the port creation flow.
     TEST_F(PortsOrchTest, PortAttributeSetOnCreation)
     {

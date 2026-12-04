@@ -443,6 +443,7 @@ private:
 
     void removePortFromLanesMap(string alias);
     void removePortFromPortListMap(sai_object_id_t port_id);
+    void updatePortConfigDoneCount();
     bool getPortLanes(sai_object_id_t port_id, set<uint32_t> &lanes) const;
     bool getHigherLaneSibling(const string &alias, string &sibling) const;
     bool isPortLanesUnchanged(sai_object_id_t port_id, const vector<FieldValueTuple> &fvs) const;
