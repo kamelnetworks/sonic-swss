@@ -42,6 +42,7 @@
 #include "fdborch.h"
 #include "p4orch/p4orch.h"
 #include "switchorch.h"
+#include "sfloworch.h"
 #include "stringutility.h"
 #include "subscriberstatetable.h"
 #include "warm_restart.h"
@@ -6453,6 +6454,16 @@ void PortsOrch::doPortTask(Consumer &consumer)
                 // Ideally this should be tracked by SAI redis.
                 // Until then, let this snippet be here.
                 SWSS_LOG_WARN("Cannot remove port as bridge port OID is present %" PRIx64 , bridge_port_oid);
+                it++;
+                continue;
+            }
+
+            // The session DEL may arrive after the PORT DEL. Clear the SAI
+            // bindings while the port still exists and before teardown.
+            auto sflowOrch = gDirectory.get<SflowOrch*>();
+            if (sflowOrch && !sflowOrch->removePortSession(port_id))
+            {
+                SWSS_LOG_WARN("Unable to remove port %s: sFlow cleanup pending", alias.c_str());
                 it++;
                 continue;
             }
