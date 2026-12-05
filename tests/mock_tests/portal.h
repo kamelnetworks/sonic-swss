@@ -111,6 +111,11 @@ struct Portal
             return obj.m_sflowPortInfoMap;
         }
 
+        static std::map<sai_object_id_t, uint32_t> getSflowUnbindFailures(SflowOrch &obj)
+        {
+            return obj.m_sflowUnbindFailures;
+        }
+
         static bool getSflowDropMonitorStatusEnable(SflowOrch &obj)
         {
             return obj.m_sflowDropMonitor.m_enable;
