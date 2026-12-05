@@ -1797,6 +1797,64 @@ namespace sflow_test
         EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
     }
 
+    TEST_F(SflowOrchTest, PersistentUnbindFailureKeepsPortDeleteDeferredAndCountsAttempts)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard sampleGuard;
+        mirror_sample_port_wrap_ut::g_require_samplepacket_unbound_on_port_remove = true;
+        MockSflowOrch mock_orch;
+        gDirectory.set(&mock_orch.get());
+        setSflowGlobal(mock_orch, {{"admin_state", "up"}});
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        mock_orch.doSflowSessionTableTask({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "up"}, {"sample_rate", "2000"}}}
+        });
+        const auto sample_id = getIngressSamplepacket(port.m_port_id);
+        ASSERT_NE(sample_id, SAI_NULL_OBJECT_ID);
+
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({{"Ethernet0", DEL_COMMAND, {}}});
+
+        // Run past the log interval so the periodic WARN branch is exercised too.
+        const uint32_t passes = SFLOW_UNBIND_LOG_INTERVAL + 1;
+        {
+            static decltype(sai_port_api->set_port_attribute) setPortAttribute;
+            setPortAttribute = sai_port_api->set_port_attribute;
+            ScopedSaiApiOverride<sai_port_api_t> portApi(sai_port_api);
+            portApi.api().set_port_attribute = [](sai_object_id_t id, const sai_attribute_t *attr) -> sai_status_t
+            {
+                if (attr->id == SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE &&
+                    attr->value.oid == SAI_NULL_OBJECT_ID)
+                {
+                    return SAI_STATUS_FAILURE;
+                }
+                return setPortAttribute(id, attr);
+            };
+            for (uint32_t i = 0; i < passes; ++i)
+            {
+                static_cast<Orch*>(gPortsOrch)->doTask();
+            }
+        }
+
+        // Still deferred: the port, its binding and the bookkeeping are all kept.
+        Port remaining;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), sample_id);
+        auto info = Portal::SflowOrchInternal::getSflowPortInfoMap(mock_orch.get());
+        EXPECT_NE(info.find(port.m_port_id), info.end());
+        auto failures = Portal::SflowOrchInternal::getSflowUnbindFailures(mock_orch.get());
+        ASSERT_NE(failures.find(port.m_port_id), failures.end());
+        EXPECT_EQ(failures.at(port.m_port_id), passes);
+
+        // Once the unbind succeeds the DEL completes and the counter is cleared.
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        EXPECT_FALSE(gPortsOrch->getPort("Ethernet0", remaining));
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowUnbindFailures(mock_orch.get()).empty());
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowSampleMap(mock_orch.get()).empty());
+    }
+
     TEST_F(SflowOrchTest, SessionDeleteProceedsPastDisabledSessionSet)
     {
         mirror_sample_port_wrap_ut::PortSampleSaiGuard sampleGuard;

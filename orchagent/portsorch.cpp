@@ -6417,7 +6417,8 @@ void PortsOrch::doPortTask(Consumer &consumer)
             auto sflowOrch = gDirectory.get<SflowOrch*>();
             if (sflowOrch && !sflowOrch->removePortSession(port_id))
             {
-                SWSS_LOG_WARN("Unable to remove port %s: sFlow cleanup pending", alias.c_str());
+                // SflowOrch logs the unbind failure itself, rate-limited.
+                SWSS_LOG_INFO("Unable to remove port %s: sFlow cleanup pending", alias.c_str());
                 it++;
                 continue;
             }

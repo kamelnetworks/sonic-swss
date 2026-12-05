@@ -10,6 +10,8 @@
 #include "warm_restart.h"
 
 #define SFLOW_DROP_MONITOR_CONFIG_PATH "/usr/share/sonic/templates/sflow_mod.json"
+// A persistently failing samplepacket unbind is logged once, then every N retries
+#define SFLOW_UNBIND_LOG_INTERVAL 60
 
 struct SflowPortInfo
 {
@@ -123,6 +125,8 @@ private:
     // True while replaying APP_DB after a warm restart; ports still carry their
     // pre-restart samplepacket bindings until APPLY_VIEW reconciles them.
     bool                m_isWarmRestoreStage = false;
+    // Consecutive failed samplepacket unbinds per port, to rate-limit their logs
+    std::map<sai_object_id_t, uint32_t> m_sflowUnbindFailures;
 
 
     virtual void doTask(Consumer& consumer);

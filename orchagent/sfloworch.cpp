@@ -906,23 +906,42 @@ bool SflowOrch::sflowDelPort(sai_object_id_t port_id, string direction)
         sai_attribute_t attr{};
         attr.id = attr_id;
         attr.value.oid = SAI_NULL_OBJECT_ID;
-        const auto status = sai_port_api->set_port_attribute(port_id, &attr);
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            // A failed SET must not let teardown forget a binding that may
-            // still exist, regardless of the generic SET retry policy.
-            SWSS_LOG_ERROR("Failed to unbind samplepacket attribute %d on port %" PRIx64 ", rv: %d",
-                           attr_id, port_id, status);
-            return false;
-        }
-        return true;
+        return sai_port_api->set_port_attribute(port_id, &attr);
     };
 
-    const bool ingress = (direction != "rx" && direction != "both") ||
-                         unbind(SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE);
-    const bool egress = (direction != "tx" && direction != "both") ||
-                        unbind(SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE);
-    return ingress && egress;
+    const sai_status_t ingress = (direction == "rx" || direction == "both") ?
+                         unbind(SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE) : SAI_STATUS_SUCCESS;
+    const sai_status_t egress = (direction == "tx" || direction == "both") ?
+                        unbind(SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE) : SAI_STATUS_SUCCESS;
+    if (ingress == SAI_STATUS_SUCCESS && egress == SAI_STATUS_SUCCESS)
+    {
+        m_sflowUnbindFailures.erase(port_id);
+        return true;
+    }
+
+    // A failed SET must not let teardown forget a binding that may still
+    // exist, so the caller keeps retrying. Log the first failure as an error
+    // and then only every SFLOW_UNBIND_LOG_INTERVAL attempts, so a persistent
+    // failure doesn't flood syslog on every retry pass.
+    const auto attempts = ++m_sflowUnbindFailures[port_id];
+    const auto info = m_sflowPortInfoMap.find(port_id);
+    const char *alias = (info != m_sflowPortInfoMap.end()) ? info->second.m_alias.c_str() : "unknown";
+    if (attempts == 1)
+    {
+        SWSS_LOG_ERROR("Failed to unbind samplepacket on port %s (oid %" PRIx64 ", ingress rv: %d, egress rv: %d), will retry",
+                       alias, port_id, ingress, egress);
+    }
+    else if (attempts % SFLOW_UNBIND_LOG_INTERVAL == 0)
+    {
+        SWSS_LOG_WARN("Samplepacket unbind on port %s (oid %" PRIx64 ") still failing after %u attempts (ingress rv: %d, egress rv: %d), keeping the binding and retrying",
+                      alias, port_id, attempts, ingress, egress);
+    }
+    else
+    {
+        SWSS_LOG_DEBUG("Samplepacket unbind on port %s (oid %" PRIx64 ") failed, attempt %u (ingress rv: %d, egress rv: %d)",
+                       alias, port_id, attempts, ingress, egress);
+    }
+    return false;
 }
 
 bool SflowOrch::sflowUpdateSampleDirection(sai_object_id_t port_id, string old_dir, string new_dir)
@@ -1190,6 +1209,7 @@ bool SflowOrch::releaseSflowPortInfo(SflowPortInfoMap::iterator port_info)
             session->second.ref_count--;
         }
     }
+    m_sflowUnbindFailures.erase(port_info->first);
     m_sflowPortInfoMap.erase(port_info);
     return true;
 }
@@ -1224,6 +1244,7 @@ bool SflowOrch::handleSflowSessionDelByAlias(const string &alias)
         if (it->second.m_alias == alias)
         {
             SWSS_LOG_NOTICE("Port %s no longer exists, releasing its sFlow session", alias.c_str());
+            // No unbind needed: PortsOrch already unbound it via removePortSession() before removing the port.
             return releaseSflowPortInfo(it);
         }
     }
