@@ -10,6 +10,8 @@
 #include "warm_restart.h"
 
 #define SFLOW_DROP_MONITOR_CONFIG_PATH "/usr/share/sonic/templates/sflow_mod.json"
+// A persistently failing samplepacket unbind is logged once, then every N retries
+#define SFLOW_UNBIND_LOG_INTERVAL 60
 
 struct SflowPortInfo
 {
@@ -111,6 +113,7 @@ class SflowOrch : public Orch
 {
 public:
     SflowOrch(DBConnector* db, std::vector<std::string> &tableNames);
+    bool removePortSession(sai_object_id_t port_id);
 
 private:
     SflowPortInfoMap    m_sflowPortInfoMap;
@@ -122,6 +125,8 @@ private:
     // True while replaying APP_DB after a warm restart; ports still carry their
     // pre-restart samplepacket bindings until APPLY_VIEW reconciles them.
     bool                m_isWarmRestoreStage = false;
+    // Consecutive failed samplepacket unbinds per port, to rate-limit their logs
+    std::map<sai_object_id_t, uint32_t> m_sflowUnbindFailures;
 
 
     virtual void doTask(Consumer& consumer);
@@ -133,7 +138,6 @@ private:
     bool sflowUpdateRate(sai_object_id_t port_id, uint32_t rate);
     bool sflowUpdateSampleDirection(sai_object_id_t port_id, string old_dir, string new_dir);
     uint32_t sflowSessionGetRate(sai_object_id_t sample_id);
-    bool handleSflowSessionDel(sai_object_id_t port_id);
     bool handleSflowSessionDelByAlias(const string &alias);
     bool releaseSflowPortInfo(SflowPortInfoMap::iterator port_info);
     bool sflowExtractInfo(vector<FieldValueTuple> &fvs, bool &admin, uint32_t &rate, string &dir);

@@ -2,6 +2,7 @@
 #include "sfloworch.h"
 #include "tokenize.h"
 
+#include <algorithm>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -742,18 +743,12 @@ bool SflowOrch::sflowCreateSession(uint32_t rate, SflowSession &session)
 
 bool SflowOrch::sflowDestroySession(SflowSession &session)
 {
-    sai_status_t    sai_rc;
-
-    sai_rc = sai_samplepacket_api->remove_samplepacket(session.m_sample_id);
-    if (sai_rc != SAI_STATUS_SUCCESS)
+    const auto status = sai_samplepacket_api->remove_samplepacket(session.m_sample_id);
+    if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_NOT_FOUND)
     {
-        SWSS_LOG_ERROR("Failed to destroy sample packet session with id %" PRIx64 "",
-                       session.m_sample_id);
-        task_process_status handle_status = handleSaiRemoveStatus(SAI_API_SAMPLEPACKET, sai_rc);
-        if (handle_status != task_success)
-        {
-            return parseHandleSaiStatusFailure(handle_status);
-        }
+        SWSS_LOG_ERROR("Failed to destroy sample packet session with id %" PRIx64 ", rv: %d",
+                       session.m_sample_id, status);
+        return false;
     }
     return true;
 }
@@ -903,46 +898,50 @@ bool SflowOrch::sflowAddPort(sai_object_id_t sample_id, sai_object_id_t port_id,
 
 bool SflowOrch::sflowDelPort(sai_object_id_t port_id, string direction)
 {
-    sai_attribute_t attr;
-    sai_status_t    sai_rc;
-
     SWSS_LOG_DEBUG("sflowDelPort  portOid %" PRIx64 " dir %s",
                            port_id, direction.c_str());
 
-    if (direction == "both" || direction == "rx")
+    auto unbind = [port_id](sai_port_attr_t attr_id)
     {
-        attr.id = SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE;
+        sai_attribute_t attr{};
+        attr.id = attr_id;
         attr.value.oid = SAI_NULL_OBJECT_ID;
-        sai_rc = sai_port_api->set_port_attribute(port_id, &attr);
+        return sai_port_api->set_port_attribute(port_id, &attr);
+    };
 
-        if (sai_rc != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("Failed to delete session on port %" PRIx64, port_id);
-            task_process_status handle_status = handleSaiSetStatus(SAI_API_PORT, sai_rc);
-            if (handle_status != task_success)
-            {
-                return parseHandleSaiStatusFailure(handle_status);
-            }
-        }
+    const sai_status_t ingress = (direction == "rx" || direction == "both") ?
+                         unbind(SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE) : SAI_STATUS_SUCCESS;
+    const sai_status_t egress = (direction == "tx" || direction == "both") ?
+                        unbind(SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE) : SAI_STATUS_SUCCESS;
+    if (ingress == SAI_STATUS_SUCCESS && egress == SAI_STATUS_SUCCESS)
+    {
+        m_sflowUnbindFailures.erase(port_id);
+        return true;
     }
 
-    if (direction == "both" || direction == "tx")
+    // A failed SET must not let teardown forget a binding that may still
+    // exist, so the caller keeps retrying. Log the first failure as an error
+    // and then only every SFLOW_UNBIND_LOG_INTERVAL attempts, so a persistent
+    // failure doesn't flood syslog on every retry pass.
+    const auto attempts = ++m_sflowUnbindFailures[port_id];
+    const auto info = m_sflowPortInfoMap.find(port_id);
+    const char *alias = (info != m_sflowPortInfoMap.end()) ? info->second.m_alias.c_str() : "unknown";
+    if (attempts == 1)
     {
-        attr.id = SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
-        attr.value.oid = SAI_NULL_OBJECT_ID;
-        sai_rc = sai_port_api->set_port_attribute(port_id, &attr);
-
-        if (sai_rc != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("Failed to delete session on port %" PRIx64, port_id);
-            task_process_status handle_status = handleSaiSetStatus(SAI_API_PORT, sai_rc);
-            if (handle_status != task_success)
-            {
-                return parseHandleSaiStatusFailure(handle_status);
-            }
-        }
+        SWSS_LOG_ERROR("Failed to unbind samplepacket on port %s (oid %" PRIx64 ", ingress rv: %d, egress rv: %d), will retry",
+                       alias, port_id, ingress, egress);
     }
-    return true;
+    else if (attempts % SFLOW_UNBIND_LOG_INTERVAL == 0)
+    {
+        SWSS_LOG_WARN("Samplepacket unbind on port %s (oid %" PRIx64 ") still failing after %u attempts (ingress rv: %d, egress rv: %d), keeping the binding and retrying",
+                      alias, port_id, attempts, ingress, egress);
+    }
+    else
+    {
+        SWSS_LOG_DEBUG("Samplepacket unbind on port %s (oid %" PRIx64 ") failed, attempt %u (ingress rv: %d, egress rv: %d)",
+                       alias, port_id, attempts, ingress, egress);
+    }
+    return false;
 }
 
 bool SflowOrch::sflowUpdateSampleDirection(sai_object_id_t port_id, string old_dir, string new_dir)
@@ -1189,22 +1188,33 @@ uint32_t SflowOrch::sflowSessionGetRate(sai_object_id_t m_sample_id)
  * or the port no longer exists. */
 bool SflowOrch::releaseSflowPortInfo(SflowPortInfoMap::iterator port_info)
 {
-    uint32_t rate = sflowSessionGetRate(port_info->second.m_sample_id);
-
-    m_sflowPortInfoMap.erase(port_info);
-    m_sflowRateSampleMap[rate].ref_count--;
-    if (m_sflowRateSampleMap[rate].ref_count == 0)
+    const auto sample_id = port_info->second.m_sample_id;
+    auto session = std::find_if(m_sflowRateSampleMap.begin(), m_sflowRateSampleMap.end(),
+                                [sample_id](const SflowRateSampleMap::value_type &entry)
+                                {
+                                    return entry.second.m_sample_id == sample_id;
+                                });
+    if (session != m_sflowRateSampleMap.end())
     {
-        if (!sflowDestroySession(m_sflowRateSampleMap[rate]))
+        if (session->second.ref_count <= 1)
         {
-            return false;
+            if (!sflowDestroySession(session->second))
+            {
+                return false;
+            }
+            m_sflowRateSampleMap.erase(session);
         }
-        m_sflowRateSampleMap.erase(rate);
+        else
+        {
+            session->second.ref_count--;
+        }
     }
+    m_sflowUnbindFailures.erase(port_info->first);
+    m_sflowPortInfoMap.erase(port_info);
     return true;
 }
 
-bool SflowOrch::handleSflowSessionDel(sai_object_id_t port_id)
+bool SflowOrch::removePortSession(sai_object_id_t port_id)
 {
     auto sflowInfo = m_sflowPortInfoMap.find(port_id);
 
@@ -1234,6 +1244,7 @@ bool SflowOrch::handleSflowSessionDelByAlias(const string &alias)
         if (it->second.m_alias == alias)
         {
             SWSS_LOG_NOTICE("Port %s no longer exists, releasing its sFlow session", alias.c_str());
+            // No unbind needed: PortsOrch already unbound it via removePortSession() before removing the port.
             return releaseSflowPortInfo(it);
         }
     }
@@ -1301,7 +1312,8 @@ void SflowOrch::doTask(Consumer &consumer)
 
             if (!m_sflowStatus)
             {
-                return;
+                it++;
+                continue;
             }
             auto sflowInfo = m_sflowPortInfoMap.find(port.m_port_id);
             if (sflowInfo != m_sflowPortInfoMap.end())
@@ -1408,7 +1420,7 @@ void SflowOrch::doTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            if (!handleSflowSessionDel(port.m_port_id))
+            if (!removePortSession(port.m_port_id))
             {
                 it++;
                 continue;
