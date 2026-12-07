@@ -125,6 +125,69 @@ namespace intfmgr_ut
         ASSERT_EQ(ip_cmd_called, 2);
     }
 
+    TEST_F(IntfMgrTest, testDeleteGlobalIpv6AddressFlushesKernelNeighbors){
+        Ethernet0IPv6Set = true;
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        std::vector<swss::FieldValueTuple> values;
+        values.emplace_back("state", "ok");
+        intfmgr.m_statePortTable.set("Ethernet0", values, "SET", "");
+        values.clear();
+        values.emplace_back("vrf", "");
+        intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
+
+        const std::vector<std::string> keys = {"Ethernet0", "2001:db8::1/64"};
+        const std::vector<swss::FieldValueTuple> data;
+        ASSERT_TRUE(intfmgr.doIntfAddrTask(keys, data, "SET"));
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask(keys, data, "DEL"));
+
+        ASSERT_TRUE(commandWasIssued("/sbin/ip -6 neigh flush to \"2001:db8::1/64\" dev \"Ethernet0\""));
+    }
+
+    TEST_F(IntfMgrTest, testDeleteGlobalIpv4AddressFlushesKernelNeighbors){
+        Ethernet0IPv6Set = true;
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        std::vector<swss::FieldValueTuple> values;
+        values.emplace_back("state", "ok");
+        intfmgr.m_statePortTable.set("Ethernet0", values, "SET", "");
+        values.clear();
+        values.emplace_back("vrf", "");
+        intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
+
+        const std::vector<std::string> keys = {"Ethernet0", "10.0.0.1/31"};
+        const std::vector<swss::FieldValueTuple> data;
+        ASSERT_TRUE(intfmgr.doIntfAddrTask(keys, data, "SET"));
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask(keys, data, "DEL"));
+
+        ASSERT_TRUE(commandWasIssued("/sbin/ip neigh flush to \"10.0.0.1/31\" dev \"Ethernet0\""));
+    }
+
+    TEST_F(IntfMgrTest, testDeleteLinkLocalIpv6AddressDoesNotFlushKernelNeighbors){
+        Ethernet0IPv6Set = true;
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        std::vector<swss::FieldValueTuple> values;
+        values.emplace_back("state", "ok");
+        intfmgr.m_statePortTable.set("Ethernet0", values, "SET", "");
+        values.clear();
+        values.emplace_back("vrf", "");
+        intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
+
+        const std::vector<std::string> keys = {"Ethernet0", "fe80::1/64"};
+        const std::vector<swss::FieldValueTuple> data;
+        ASSERT_TRUE(intfmgr.doIntfAddrTask(keys, data, "SET"));
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask(keys, data, "DEL"));
+
+        ASSERT_FALSE(commandWasIssued("neigh flush"));
+    }
+
     TEST_F(IntfMgrTest, testNoSettingIpv6Flag){
         Ethernet0IPv6Set = true; // Assuming it is already set by SDK
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
