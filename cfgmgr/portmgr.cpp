@@ -339,18 +339,33 @@ void PortMgr::doTask(Consumer &consumer)
 
             if (!admin_status.empty())
             {
-                if (admin_status == "up" && isConfiguredLagMember(alias))
+                bool defer_admin_up = false;
+
+                if (admin_status == "up")
                 {
-                    /* teammgrd sets members down before teamd enslaves them and
-                     * then applies the configured admin status. Raising the
-                     * netdev here races that window: the kernel refuses to add
-                     * an IFF_UP port to a team (EBUSY), so the first enslave
-                     * fails and teammgrd has to retry. Leave the kernel link
-                     * down and only publish the intended state for orchagent. */
-                    writeConfigToAppDb(alias, "admin_status", admin_status);
-                    SWSS_LOG_NOTICE("Deferring %s admin status to teammgrd because it is a LAG member", alias.c_str());
+                    std::string lag, master;
+                    if (isConfiguredLagMember(alias, lag))
+                    {
+                        auto lookup = getNetdevMaster(alias, master);
+                        /* Defer only while the member is not yet enslaved by its
+                         * configured LAG. teammgrd sets members down before teamd
+                         * enslaves them and then applies the configured admin
+                         * status. Raising the netdev in that window makes the
+                         * kernel reject the first team enslave with EBUSY. Once
+                         * the kernel master is the LAG, an admin up from the CLI
+                         * must be applied here: teammgrd ignores an already
+                         * enslaved member. */
+                        if (lookup != NetdevMasterLookup::FOUND || master != lag)
+                        {
+                            defer_admin_up = true;
+                            writeConfigToAppDb(alias, "admin_status", admin_status);
+                            SWSS_LOG_NOTICE("Deferring %s admin status to teammgrd because it is not yet enslaved by %s",
+                                            alias.c_str(), lag.c_str());
+                        }
+                    }
                 }
-                else
+
+                if (!defer_admin_up)
                 {
                     setPortAdminStatus(alias, admin_status == "up");
                     SWSS_LOG_NOTICE("Configure %s admin status to %s", alias.c_str(), admin_status.c_str());
@@ -385,7 +400,7 @@ void PortMgr::doTask(Consumer &consumer)
     }
 }
 
-bool PortMgr::isConfiguredLagMember(const string &alias)
+bool PortMgr::isConfiguredLagMember(const string &alias, string &lag)
 {
     SWSS_LOG_ENTER();
 
@@ -396,6 +411,7 @@ bool PortMgr::isConfiguredLagMember(const string &alias)
         auto tokens = tokenize(key, config_db_key_delimiter);
         if (tokens.size() == 2 && tokens[1] == alias)
         {
+            lag = tokens[0];
             return true;
         }
     }
