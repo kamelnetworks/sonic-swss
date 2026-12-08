@@ -339,8 +339,22 @@ void PortMgr::doTask(Consumer &consumer)
 
             if (!admin_status.empty())
             {
-                setPortAdminStatus(alias, admin_status == "up");
-                SWSS_LOG_NOTICE("Configure %s admin status to %s", alias.c_str(), admin_status.c_str());
+                if (admin_status == "up" && isConfiguredLagMember(alias))
+                {
+                    /* teammgrd sets members down before teamd enslaves them and
+                     * then applies the configured admin status. Raising the
+                     * netdev here races that window: the kernel refuses to add
+                     * an IFF_UP port to a team (EBUSY), so the first enslave
+                     * fails and teammgrd has to retry. Leave the kernel link
+                     * down and only publish the intended state for orchagent. */
+                    writeConfigToAppDb(alias, "admin_status", admin_status);
+                    SWSS_LOG_NOTICE("Deferring %s admin status to teammgrd because it is a LAG member", alias.c_str());
+                }
+                else
+                {
+                    setPortAdminStatus(alias, admin_status == "up");
+                    SWSS_LOG_NOTICE("Configure %s admin status to %s", alias.c_str(), admin_status.c_str());
+                }
             }
         }
         else if (op == DEL_COMMAND)
@@ -369,6 +383,24 @@ void PortMgr::doTask(Consumer &consumer)
     {
         doTask(consumer);
     }
+}
+
+bool PortMgr::isConfiguredLagMember(const string &alias)
+{
+    SWSS_LOG_ENTER();
+
+    vector<string> keys;
+    m_cfgLagMemberTable.getKeys(keys);
+    for (const auto &key : keys)
+    {
+        auto tokens = tokenize(key, config_db_key_delimiter);
+        if (tokens.size() == 2 && tokens[1] == alias)
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool PortMgr::isPortPartOfLag(const string &alias)

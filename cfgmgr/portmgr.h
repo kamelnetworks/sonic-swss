@@ -39,6 +39,7 @@ private:
     bool setPortAdminStatus(const std::string &alias, const bool up);
     bool isPortStateOk(const std::string &alias);
     bool isPortPartOfLag(const std::string &alias);
+    bool isConfiguredLagMember(const std::string &alias);
 };
 
 }
