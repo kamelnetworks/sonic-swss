@@ -1,0 +1,99 @@
+#include "ut_helper.h"
+#include "mock_orchagent_main.h"
+#include "mock_orch_test.h"
+#include "portal.h"
+
+#include <limits>
+#include <string>
+
+using namespace mock_orch_test;
+
+namespace crmorch_test
+{
+    class CrmOrchTest : public MockOrchTest
+    {
+    protected:
+        CrmOrch::CrmResourceEntry &aclCounterResource()
+        {
+            return Portal::CrmOrchInternal::getMutableResourceMap(gCrmOrch)
+                .at(CrmResourceType::CRM_ACL_COUNTER);
+        }
+
+        CrmOrch::CrmResourceCounter &counter(CrmOrch::CrmResourceEntry &resource,
+                                             const std::string &key)
+        {
+            return resource.countersMap[key];
+        }
+
+        static size_t countWarnings(const std::string &out, const std::string &needle)
+        {
+            size_t count = 0;
+            for (size_t pos = out.find(needle); pos != std::string::npos;
+                 pos = out.find(needle, pos + 1))
+            {
+                count++;
+            }
+            return count;
+        }
+    };
+
+    TEST_F(CrmOrchTest, UnderflowedAvailableCountIsSkippedAndWarnedOnce)
+    {
+        auto &resource = aclCounterResource();
+        resource.resStatus = CrmResourceStatus::CRM_RES_SUPPORTED;
+        resource.thresholdType = CrmThresholdType::CRM_PERCENTAGE;
+        resource.lowThreshold = 70;
+        resource.highThreshold = 85;
+        resource.invalidAvailableWarned = false;
+
+        auto &cnt = counter(resource, "ACL_TABLE:test");
+        cnt.usedCounter = 5;
+        cnt.availableCounter = std::numeric_limits<uint32_t>::max() - 4; // -5 as int32
+        cnt.exceededLogCounter = 0;
+
+        const char *syslogStdout = std::getenv("SWSS_SYSLOG_STDOUT");
+        swss::Logger::swssOutputNotify("orchagent", "STDERR");
+        testing::internal::CaptureStderr();
+
+        Portal::CrmOrchInternal::checkCrmThresholds(gCrmOrch);
+        Portal::CrmOrchInternal::checkCrmThresholds(gCrmOrch);
+
+        std::string out = testing::internal::GetCapturedStderr();
+        swss::Logger::swssOutputNotify("orchagent",
+            (syslogStdout != nullptr && std::string(syslogStdout) == "1") ? "STDOUT" : "SYSLOG");
+
+        EXPECT_EQ(countWarnings(out, "has invalid available count"), 1U);
+        EXPECT_EQ(cnt.exceededLogCounter, 0U);
+        EXPECT_TRUE(resource.invalidAvailableWarned);
+    }
+
+    TEST_F(CrmOrchTest, ZeroTotalIsSkippedAndWarnedOnce)
+    {
+        auto &resource = aclCounterResource();
+        resource.resStatus = CrmResourceStatus::CRM_RES_SUPPORTED;
+        resource.thresholdType = CrmThresholdType::CRM_PERCENTAGE;
+        resource.lowThreshold = 0;
+        resource.highThreshold = 0;
+        resource.invalidAvailableWarned = false;
+
+        auto &cnt = counter(resource, "ACL_TABLE:zero");
+        cnt.usedCounter = 0;
+        cnt.availableCounter = 0;
+        cnt.exceededLogCounter = 0;
+
+        const char *syslogStdout = std::getenv("SWSS_SYSLOG_STDOUT");
+        swss::Logger::swssOutputNotify("orchagent", "STDERR");
+        testing::internal::CaptureStderr();
+
+        Portal::CrmOrchInternal::checkCrmThresholds(gCrmOrch);
+        Portal::CrmOrchInternal::checkCrmThresholds(gCrmOrch);
+
+        std::string out = testing::internal::GetCapturedStderr();
+        swss::Logger::swssOutputNotify("orchagent",
+            (syslogStdout != nullptr && std::string(syslogStdout) == "1") ? "STDOUT" : "SYSLOG");
+
+        EXPECT_EQ(countWarnings(out, "has invalid available count"), 1U);
+        EXPECT_EQ(cnt.exceededLogCounter, 0U);
+        EXPECT_TRUE(resource.invalidAvailableWarned);
+    }
+}

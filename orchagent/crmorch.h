@@ -119,6 +119,7 @@ private:
         std::map<std::string, CrmResourceCounter> countersMap;
 
         CrmResourceStatus resStatus = CrmResourceStatus::CRM_RES_SUPPORTED;
+        bool invalidAvailableWarned = false;
     };
 
     std::chrono::seconds m_pollingInterval;
