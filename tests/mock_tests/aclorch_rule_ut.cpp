@@ -508,6 +508,84 @@ namespace aclorch_rule_test
         ASSERT_TRUE(cache->getRetryMap().empty());
     }
 
+    /* A SAI failure that can never succeed on retry must drop the task after
+     * one attempt, instead of leaving it in m_toSync and logging every pass. */
+    TEST_F(AclResourceExhaustionTest, PermanentFailureDroppedWithNoRetryLoop)
+    {
+        auto *cache = getRuleRetryCache();
+        ASSERT_NE(cache, nullptr);
+
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .Times(1)
+            .WillOnce(Return(SAI_STATUS_INVALID_PARAMETER));
+
+        auto consumer = unique_ptr<Consumer>(new Consumer(
+            new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
+            gAclOrch, CFG_ACL_RULE_TABLE_NAME));
+        consumer->addToSync({
+            {
+                acl_table + "|" + acl_rule_1,
+                SET_COMMAND,
+                {
+                    { RULE_PRIORITY, "9999" },
+                    { MATCH_SRC_IP, "10.0.0.1/32" },
+                    { ACTION_PACKET_ACTION, PACKET_ACTION_DROP }
+                }
+            }
+        });
+
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule_1));
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_TRUE(cache->getRetryMap().empty());
+
+        /* A second doTask on the same consumer must not call SAI again. */
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_TRUE(consumer->m_toSync.empty());
+    }
+
+    /* A generic transient failure remains in m_toSync and is retried; logging
+     * is suppressed after the first failed pass until the rule changes state. */
+    TEST_F(AclResourceExhaustionTest, GenericTransientFailureKeepsRetrying)
+    {
+        auto *cache = getRuleRetryCache();
+        ASSERT_NE(cache, nullptr);
+
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .Times(3)
+            .WillOnce(Return(SAI_STATUS_FAILURE))
+            .WillOnce(Return(SAI_STATUS_FAILURE))
+            .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid), Return(SAI_STATUS_SUCCESS)));
+
+        auto consumer = unique_ptr<Consumer>(new Consumer(
+            new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
+            gAclOrch, CFG_ACL_RULE_TABLE_NAME));
+        consumer->addToSync({
+            {
+                acl_table + "|" + acl_rule_1,
+                SET_COMMAND,
+                {
+                    { RULE_PRIORITY, "9999" },
+                    { MATCH_SRC_IP, "10.0.0.1/32" },
+                    { ACTION_PACKET_ACTION, PACKET_ACTION_DROP }
+                }
+            }
+        });
+
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule_1));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+        ASSERT_TRUE(cache->getRetryMap().empty());
+
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule_1));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_TRUE(gAclOrch->getAclRule(acl_table, acl_rule_1));
+        ASSERT_TRUE(consumer->m_toSync.empty());
+    }
+
     /* After a rule is parked due to resource exhaustion, removing another rule from the same
      * table should mark the constraint as resolved, allowing the parked rule to be retried. */
     TEST_F(AclResourceExhaustionTest, RuleRetriedAfterResourceFreed)
@@ -575,5 +653,95 @@ namespace aclorch_rule_test
         ASSERT_FALSE(isSaiStatusResourceFull(SAI_STATUS_SUCCESS));
         ASSERT_FALSE(isSaiStatusResourceFull(SAI_STATUS_FAILURE));
         ASSERT_FALSE(isSaiStatusResourceFull(SAI_STATUS_NOT_SUPPORTED));
+    }
+
+    TEST_F(AclResourceExhaustionTest, IsSaiStatusPermanentFailureHelper)
+    {
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_INVALID_PARAMETER));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_NOT_SUPPORTED));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_NOT_IMPLEMENTED));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_INVALID_ATTRIBUTE_0));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_INVALID_ATTR_VALUE_0));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_ATTR_NOT_SUPPORTED_0));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_ATTR_NOT_IMPLEMENTED_0));
+        ASSERT_TRUE(isSaiStatusPermanentFailure(SAI_STATUS_UNKNOWN_ATTRIBUTE_0));
+        ASSERT_FALSE(isSaiStatusPermanentFailure(SAI_STATUS_SUCCESS));
+        ASSERT_FALSE(isSaiStatusPermanentFailure(SAI_STATUS_FAILURE));
+        ASSERT_FALSE(isSaiStatusPermanentFailure(SAI_STATUS_TABLE_FULL));
+        ASSERT_FALSE(isSaiStatusPermanentFailure(SAI_STATUS_INSUFFICIENT_RESOURCES));
+    }
+
+    struct AclVlanDependencyTest : public AclOrchRuleTest
+    {
+        string acl_table_type = "L3_VLAN_TEST_TYPE";
+        string acl_table = "L3_VLAN_TEST_TABLE";
+        string acl_rule = "VLAN_RULE";
+        sai_object_id_t acl_entry_oid = 0x500000000101;
+
+        void PostSetUp() override
+        {
+            AclOrchRuleTest::PostSetUp();
+            doAclTableTypeTask({
+                {
+                    acl_table_type,
+                    SET_COMMAND,
+                    {
+                        { ACL_TABLE_TYPE_MATCHES, string(MATCH_VLAN_ID) },
+                        { ACL_TABLE_TYPE_ACTIONS, ACTION_PACKET_ACTION },
+                    }
+                }
+            });
+            doAclTableTask({
+                {
+                    acl_table,
+                    SET_COMMAND,
+                    {
+                        { ACL_TABLE_TYPE, acl_table_type },
+                        { ACL_TABLE_STAGE, STAGE_INGRESS },
+                    }
+                }
+            });
+        }
+
+        void addVlan(uint16_t vlan_id)
+        {
+            Table vlan_table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+            vlan_table.set("Vlan" + to_string(vlan_id),
+                           { { "admin_status", "up" }, { "mtu", "9100" } });
+            gPortsOrch->addExistingData(&vlan_table);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        }
+    };
+
+    TEST_F(AclVlanDependencyTest, RuleWaitsForVlanThenInstalls)
+    {
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry).Times(0);
+
+        auto consumer = unique_ptr<Consumer>(new Consumer(
+            new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
+            gAclOrch, CFG_ACL_RULE_TABLE_NAME));
+        consumer->addToSync({
+            {
+                acl_table + "|" + acl_rule,
+                SET_COMMAND,
+                {
+                    { RULE_PRIORITY, "9999" },
+                    { MATCH_VLAN_ID, "921" },
+                    { ACTION_PACKET_ACTION, PACKET_ACTION_DROP }
+                }
+            }
+        });
+
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
+        addVlan(921);
+
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid), Return(SAI_STATUS_SUCCESS)));
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_TRUE(gAclOrch->getAclRule(acl_table, acl_rule));
+        ASSERT_TRUE(consumer->m_toSync.empty());
     }
 }

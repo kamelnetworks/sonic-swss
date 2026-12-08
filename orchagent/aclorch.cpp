@@ -1590,8 +1590,11 @@ bool AclRule::createRule()
             SWSS_LOG_NOTICE("ACL rule %s already exists", m_id.c_str());
             return true;
         }
-        SWSS_LOG_ERROR("Failed to create ACL rule %s, rv:%d",
-                m_id.c_str(), status);
+        if (m_logCreateFailure)
+        {
+            SWSS_LOG_ERROR("Failed to create ACL rule %s, rv:%d",
+                    m_id.c_str(), status);
+        }
         AclRange::remove(range_objects, range_object_list.count);
         decreaseNextHopRefCount();
     }
@@ -3354,8 +3357,11 @@ bool AclTable::add(shared_ptr<AclRule> newRule)
     }
     else
     {
-        SWSS_LOG_ERROR("Failed to create ACL rule %s in table %s",
-                rule_id.c_str(), id.c_str());
+        if (newRule->shouldLogCreateFailure())
+        {
+            SWSS_LOG_ERROR("Failed to create ACL rule %s in table %s",
+                    rule_id.c_str(), id.c_str());
+        }
         return false;
     }
 }
@@ -5880,6 +5886,18 @@ void AclOrch::doAclTableTask(Consumer &consumer)
     }
 }
 
+bool AclOrch::shouldLogAclRuleFailure(const string &key, sai_status_t status)
+{
+    auto it = m_aclRuleFailureLog.find(key);
+    if (it != m_aclRuleFailureLog.end() && it->second == status)
+    {
+        return false;
+    }
+
+    m_aclRuleFailureLog[key] = status;
+    return true;
+}
+
 void AclOrch::doAclRuleTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
@@ -6027,6 +6045,8 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
         if (removeAclRule(table_id, rule_id))
         {
             removeAclRuleStatus(table_id, rule_id);
+            m_aclRuleFailureLog.erase(table_id + "|" + rule_id);
+            m_aclRuleWaitingForVlan.erase(table_id + "|" + rule_id);
             consumer.m_toSync.erase(it);
 
             /* Notify retry cache that resources may have been freed for this table,
@@ -6134,6 +6154,8 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             bool bHasIPProtocol = false;
             bool bHasIPV4 = false;
             bool bHasIPV6 = false;
+            bool bHasVlanId = false;
+            sai_vlan_id_t matchedVlanId = 0;
             for (const auto& itr : kfvFieldsValues(t))
             {
                 string attr_name = to_upper(fvField(itr));
@@ -6162,6 +6184,11 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                 }
                 else if (newRule->validateAddMatch(attr_name, attr_value))
                 {
+                    if (attr_name == MATCH_VLAN_ID)
+                    {
+                        matchedVlanId = to_uint<sai_vlan_id_t>(attr_value);
+                        bHasVlanId = true;
+                    }
                     SWSS_LOG_INFO("Added match attribute '%s'", attr_name.c_str());
                 }
                 else if (newRule->validateAddAction(attr_name, attr_value))
@@ -6212,40 +6239,99 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             // validate and create ACL rule
             if (bAllAttributesOk && newRule->processPendingIpFields() && newRule->validate())
             {
+                string failure_key = table_id + "|" + rule_id;
+
+                /* A VLAN_ID match is only programmable once that VLAN exists.
+                 * Keep the task in m_toSync so a later VLAN creation lets it
+                 * install, but log the wait only once. */
+                if (bHasVlanId)
+                {
+                    Port vlan;
+                    if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
+                    {
+                        if (m_aclRuleWaitingForVlan.insert(failure_key).second)
+                        {
+                            SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
+                                    rule_id.c_str(), table_id.c_str(), matchedVlanId);
+                        }
+                        setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                        it++;
+                        continue;
+                    }
+                    m_aclRuleWaitingForVlan.erase(failure_key);
+                }
+
+                /* doAclRuleTask logs one verdict per failure episode below;
+                 * suppress the lower layers' duplicate error lines. */
+                newRule->setLogCreateFailure(false);
+                sai_status_t status = SAI_STATUS_SUCCESS;
                 if (addAclRule(newRule, table_id))
                 {
                     setAclRuleStatus(table_id, rule_id, AclObjectStatus::ACTIVE);
+                    m_aclRuleFailureLog.erase(failure_key);
+                    m_aclRuleWaitingForVlan.erase(failure_key);
                     it = consumer.m_toSync.erase(it);
                 }
-                else if (isSaiStatusResourceFull(newRule->getLastSaiStatus()))
+                else
                 {
-                    /* Park resource-exhaustion failures in the retry cache.
-                     * They will be re-queued when resources are freed (i.e.,
-                     * when an ACL rule is successfully removed from this table). */
-                    SWSS_LOG_WARN("ACL rule %s in table %s failed due to resource exhaustion, parking for retry",
-                            rule_id.c_str(), table_id.c_str());
-                    auto cst = make_constraint(RETRY_CST_SAI_RESOURCE, table_id);
-                    if (consumer.addToRetry(it->second, cst))
+                    status = newRule->getLastSaiStatus();
+                    if (isSaiStatusResourceFull(status))
                     {
-                        setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                        /* Park resource-exhaustion failures in the retry cache.
+                         * They will be re-queued when resources are freed (i.e.,
+                         * when an ACL rule is successfully removed from this table). */
+                        if (shouldLogAclRuleFailure(failure_key, status))
+                        {
+                            SWSS_LOG_WARN("ACL rule %s in table %s failed due to resource exhaustion "
+                                    "(status %d), parking for retry",
+                                    rule_id.c_str(), table_id.c_str(), status);
+                        }
+                        auto cst = make_constraint(RETRY_CST_SAI_RESOURCE, table_id);
+                        if (consumer.addToRetry(it->second, cst))
+                        {
+                            setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                            it = consumer.m_toSync.erase(it);
+                        }
+                        else
+                        {
+                            string parking_failure_key = failure_key + "|park";
+                            if (shouldLogAclRuleFailure(parking_failure_key, status))
+                            {
+                                SWSS_LOG_ERROR("Failed to park ACL rule %s in table %s in retry cache",
+                                        rule_id.c_str(), table_id.c_str());
+                            }
+                            setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                            it++;
+                        }
+                    }
+                    else if (isSaiStatusPermanentFailure(status))
+                    {
+                        if (shouldLogAclRuleFailure(failure_key, status))
+                        {
+                            SWSS_LOG_ERROR("ACL rule %s in table %s was permanently rejected by SAI "
+                                    "(status %d); dropping the task until its configuration changes",
+                                    rule_id.c_str(), table_id.c_str(), status);
+                        }
+                        setAclRuleStatus(table_id, rule_id, AclObjectStatus::INACTIVE);
                         it = consumer.m_toSync.erase(it);
                     }
                     else
                     {
-                        SWSS_LOG_ERROR("Failed to park ACL rule %s in table %s in retry cache",
-                                rule_id.c_str(), table_id.c_str());
+                        if (shouldLogAclRuleFailure(failure_key, status))
+                        {
+                            SWSS_LOG_ERROR("Failed to create ACL rule %s in table %s "
+                                    "(status %d); retrying with logging suppressed",
+                                    rule_id.c_str(), table_id.c_str(), status);
+                        }
                         setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
                         it++;
                     }
                 }
-                else
-                {
-                    setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
-                    it++;
-                }
             }
             else
             {
+                m_aclRuleFailureLog.erase(table_id + "|" + rule_id);
+                m_aclRuleWaitingForVlan.erase(table_id + "|" + rule_id);
                 it = consumer.m_toSync.erase(it);
                 // Mark the rule inactive if the configuration is invalid
                 setAclRuleStatus(table_id, rule_id, AclObjectStatus::INACTIVE);

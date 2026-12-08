@@ -32,6 +32,7 @@ task_process_status handleSaiRemoveStatus(sai_api_t api, sai_status_t status, vo
 task_process_status handleSaiGetStatus(sai_api_t api, sai_status_t status, void *context = nullptr);
 bool parseHandleSaiStatusFailure(task_process_status status);
 bool isSaiStatusResourceFull(sai_status_t status);
+bool isSaiStatusPermanentFailure(sai_status_t status);
 void handleSaiFailure(sai_api_t api, std::string oper, sai_status_t status, bool abort_on_failure);
 
 void initSaiFailureTable();
