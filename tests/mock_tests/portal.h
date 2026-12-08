@@ -72,6 +72,17 @@ struct Portal
         {
             crmOrch->checkCrmThresholds();
         }
+
+        static void updateCrmCountersTable(CrmOrch *crmOrch)
+        {
+            crmOrch->updateCrmCountersTable();
+        }
+
+        static bool getCrmCounterValue(CrmOrch *crmOrch, const std::string &key,
+                                       const std::string &field, std::string &value)
+        {
+            return crmOrch->m_countersCrmTable->hget(key, field, value);
+        }
     };
 
     struct CoppOrchInternal

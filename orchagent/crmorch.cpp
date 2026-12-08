@@ -17,17 +17,11 @@
 #define CRM_EXCEEDED_MSG_MAX 10
 #define CRM_ACL_RESOURCE_COUNT 256
 
-// SAI returns availability as uint32_t.  A negative count is seen here as a
-// value above INT32_MAX, and used + available can wrap to zero.  Neither is a
-// usable resource total.
-static bool isValidCrmAvailableCount(uint32_t used, uint32_t available)
+// SAI returns availability as uint32_t.  An invalid negative count is seen
+// here as a value above INT32_MAX; zero is a legitimate empty resource.
+static bool isValidCrmAvailableCount(uint32_t available)
 {
-    if (available > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
-    {
-        return false;
-    }
-
-    return (static_cast<uint64_t>(used) + available) != 0;
+    return available <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
 }
 
 using namespace std;
@@ -1115,7 +1109,7 @@ void CrmOrch::updateCrmCountersTable()
 
             for (const auto &cnt : res.countersMap)
             {
-                if (!isValidCrmAvailableCount(cnt.second.usedCounter, cnt.second.availableCounter))
+                if (!isValidCrmAvailableCount(cnt.second.availableCounter))
                 {
                     // Do not publish an underflowed / garbage availability.
                     continue;
@@ -1153,7 +1147,7 @@ void CrmOrch::checkCrmThresholds()
             uint32_t percentageUtil = 0;
             string threshType = "";
 
-            if (!isValidCrmAvailableCount(cnt.usedCounter, cnt.availableCounter))
+            if (!isValidCrmAvailableCount(cnt.availableCounter))
             {
                 if (!res.invalidAvailableWarned)
                 {

@@ -67,13 +67,13 @@ namespace crmorch_test
         EXPECT_TRUE(resource.invalidAvailableWarned);
     }
 
-    TEST_F(CrmOrchTest, ZeroTotalIsSkippedAndWarnedOnce)
+    TEST_F(CrmOrchTest, ZeroTotalIsValidAndAvailableZeroIsPublished)
     {
         auto &resource = aclCounterResource();
         resource.resStatus = CrmResourceStatus::CRM_RES_SUPPORTED;
         resource.thresholdType = CrmThresholdType::CRM_PERCENTAGE;
-        resource.lowThreshold = 0;
-        resource.highThreshold = 0;
+        resource.lowThreshold = 70;
+        resource.highThreshold = 85;
         resource.invalidAvailableWarned = false;
 
         auto &cnt = counter(resource, "ACL_TABLE:zero");
@@ -87,13 +87,19 @@ namespace crmorch_test
 
         Portal::CrmOrchInternal::checkCrmThresholds(gCrmOrch);
         Portal::CrmOrchInternal::checkCrmThresholds(gCrmOrch);
+        Portal::CrmOrchInternal::updateCrmCountersTable(gCrmOrch);
 
         std::string out = testing::internal::GetCapturedStderr();
         swss::Logger::swssOutputNotify("orchagent",
             (syslogStdout != nullptr && std::string(syslogStdout) == "1") ? "STDOUT" : "SYSLOG");
 
-        EXPECT_EQ(countWarnings(out, "has invalid available count"), 1U);
+        EXPECT_EQ(countWarnings(out, "has invalid available count"), 0U);
         EXPECT_EQ(cnt.exceededLogCounter, 0U);
-        EXPECT_TRUE(resource.invalidAvailableWarned);
+        EXPECT_FALSE(resource.invalidAvailableWarned);
+
+        std::string value;
+        EXPECT_TRUE(Portal::CrmOrchInternal::getCrmCounterValue(
+            gCrmOrch, "ACL_TABLE:zero", "crm_stats_acl_counter_available", value));
+        EXPECT_EQ(value, "0");
     }
 }
