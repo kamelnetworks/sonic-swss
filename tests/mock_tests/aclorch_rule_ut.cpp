@@ -582,7 +582,11 @@ namespace aclorch_rule_test
         ASSERT_EQ(consumer->m_toSync.size(), 1u);
 
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
-        ASSERT_TRUE(gAclOrch->getAclRule(acl_table, acl_rule_1));
+        auto installed = gAclOrch->getAclRule(acl_table, acl_rule_1);
+        ASSERT_NE(installed, nullptr);
+        /* The doAclRuleTask path temporarily silenced create failures. The
+         * installed rule must get its normal logging back for later updates. */
+        ASSERT_TRUE(installed->shouldLogCreateFailure());
         ASSERT_TRUE(consumer->m_toSync.empty());
     }
 

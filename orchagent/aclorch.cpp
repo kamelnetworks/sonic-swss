@@ -6264,8 +6264,13 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                 /* doAclRuleTask logs one verdict per failure episode below;
                  * suppress the lower layers' duplicate error lines. */
                 newRule->setLogCreateFailure(false);
+                bool rule_added = addAclRule(newRule, table_id);
+                /* The stored rule outlives this task pass. Restore its normal
+                 * logging before branching, so later createRule() calls (for
+                 * example AclRuleMirror::activate on update) still report. */
+                newRule->setLogCreateFailure(true);
                 sai_status_t status = SAI_STATUS_SUCCESS;
-                if (addAclRule(newRule, table_id))
+                if (rule_added)
                 {
                     setAclRuleStatus(table_id, rule_id, AclObjectStatus::ACTIVE);
                     m_aclRuleFailureLog.erase(failure_key);
