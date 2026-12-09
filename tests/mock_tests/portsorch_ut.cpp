@@ -4158,6 +4158,86 @@ namespace portsorch_test
         ASSERT_TRUE(countersQueuePortMap.hget("", sai_serialize_object_id(readdedQ1), dummy));
     }
 
+    TEST_F(PortsOrchTest, PortDeletePgCountersCleanupWhenFlexCounterDisabled)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table pgTable = Table(m_app_db.get(), APP_BUFFER_PG_TABLE_NAME);
+        Table profileTable = Table(m_app_db.get(), APP_BUFFER_PROFILE_TABLE_NAME);
+        Table poolTable = Table(m_app_db.get(), APP_BUFFER_POOL_TABLE_NAME);
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Create PGs for Ethernet0 after the port exists.
+        poolTable.set("test_pool", {
+            { "type", "ingress" },
+            { "mode", "dynamic" },
+            { "size", "4200000" },
+        });
+        profileTable.set("test_profile", {
+            { "pool", "test_pool" },
+            { "xon", "14832" },
+            { "xoff", "14832" },
+            { "size", "35000" },
+            { "dynamic_th", "0" },
+        });
+        pgTable.set("Ethernet0:0-7", { { "profile", "test_profile" } });
+        gBufferOrch->addExistingData(&pgTable);
+        gBufferOrch->addExistingData(&poolTable);
+        gBufferOrch->addExistingData(&profileTable);
+        static_cast<Orch *>(gBufferOrch)->doTask();
+
+        string portName = "Ethernet0";
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(portName, port));
+        ASSERT_GT(port.m_priority_group_ids.size(), 0u);
+        sai_object_id_t pgOid = port.m_priority_group_ids[0];
+
+        // Populate the PG name/port/index maps with PG flex counters enabled.
+        Table flexCounterCfg = Table(m_config_db.get(), CFG_FLEX_COUNTER_TABLE_NAME);
+        const std::vector<FieldValueTuple> enable({ {FLEX_COUNTER_STATUS_FIELD, "enable"} });
+        flexCounterCfg.set("PG_WATERMARK", enable);
+        flexCounterCfg.set("PG_DROP", enable);
+        auto flexCounterOrch = gDirectory.get<FlexCounterOrch*>();
+        flexCounterOrch->addExistingData(&flexCounterCfg);
+        static_cast<Orch *>(flexCounterOrch)->doTask();
+
+        Table countersPgNameMap(m_counters_db.get(), "COUNTERS_PG_NAME_MAP");
+        Table countersPgPortMap(m_counters_db.get(), "COUNTERS_PG_PORT_MAP");
+        Table countersPgIndexMap(m_counters_db.get(), "COUNTERS_PG_INDEX_MAP");
+        string dummy;
+        ASSERT_TRUE(countersPgNameMap.hget("", portName + ":0", dummy));
+        ASSERT_TRUE(countersPgPortMap.hget("", sai_serialize_object_id(pgOid), dummy));
+        ASSERT_TRUE(countersPgIndexMap.hget("", sai_serialize_object_id(pgOid), dummy));
+
+        // A warm restart or counter reconfiguration can leave the maps in
+        // COUNTERS_DB while PG flex counters are disabled.  Deleting the port
+        // must still remove them.
+        flexCounterOrch->m_pg_enabled = false;
+        flexCounterOrch->m_pg_watermark_enabled = false;
+
+        entries.push_back({portName, "DEL", { { } }});
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        entries.clear();
+
+        ASSERT_FALSE(countersPgNameMap.hget("", portName + ":0", dummy));
+        ASSERT_FALSE(countersPgPortMap.hget("", sai_serialize_object_id(pgOid), dummy));
+        ASSERT_FALSE(countersPgIndexMap.hget("", sai_serialize_object_id(pgOid), dummy));
+    }
+
     /*
      * Emulates the Broadcom TD3 SAI: removing the port that holds the first lane
      * of a port macro tears down the whole macro, so removing any other port of
