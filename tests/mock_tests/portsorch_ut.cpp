@@ -4158,12 +4158,16 @@ namespace portsorch_test
         ASSERT_TRUE(countersQueuePortMap.hget("", sai_serialize_object_id(readdedQ1), dummy));
     }
 
-    TEST_F(PortsOrchTest, PortDeletePgCountersCleanupWhenFlexCounterDisabled)
+    // Run this on a fresh VS switch. A full port DEL + re-add leaves the shared
+    // VS switch unable to remove other ports afterwards, so it must not run in
+    // the middle of the PortsOrchTest suite.
+    struct PortsOrchPgCleanupTest : public PortsOrchTest
+    {
+    };
+
+    TEST_F(PortsOrchPgCleanupTest, PortDeletePgCountersCleanupWhenFlexCounterDisabled)
     {
         Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
-        Table pgTable = Table(m_app_db.get(), APP_BUFFER_PG_TABLE_NAME);
-        Table profileTable = Table(m_app_db.get(), APP_BUFFER_PROFILE_TABLE_NAME);
-        Table poolTable = Table(m_app_db.get(), APP_BUFFER_POOL_TABLE_NAME);
         std::deque<KeyOpFieldsValuesTuple> entries;
 
         auto &ports = defaultPortList;
@@ -4179,25 +4183,9 @@ namespace portsorch_test
         gPortsOrch->addExistingData(&portTable);
         static_cast<Orch *>(gPortsOrch)->doTask();
 
-        // Create PGs for Ethernet0 after the port exists.
-        poolTable.set("test_pool", {
-            { "type", "ingress" },
-            { "mode", "dynamic" },
-            { "size", "4200000" },
-        });
-        profileTable.set("test_profile", {
-            { "pool", "test_pool" },
-            { "xon", "14832" },
-            { "xoff", "14832" },
-            { "size", "35000" },
-            { "dynamic_th", "0" },
-        });
-        pgTable.set("Ethernet0:0-7", { { "profile", "test_profile" } });
-        gBufferOrch->addExistingData(&pgTable);
-        gBufferOrch->addExistingData(&poolTable);
-        gBufferOrch->addExistingData(&profileTable);
-        static_cast<Orch *>(gBufferOrch)->doTask();
-
+        // m_priority_group_ids come from SAI at port init; no BUFFER_PG setup is
+        // needed, and applying one would raise the port ref count and make the
+        // DEL below be refused.
         string portName = "Ethernet0";
         Port port;
         ASSERT_TRUE(gPortsOrch->getPort(portName, port));
@@ -4233,9 +4221,24 @@ namespace portsorch_test
         static_cast<Orch *>(gPortsOrch)->doTask();
         entries.clear();
 
+        ASSERT_TRUE(consumer->m_toSync.empty()) << "port DEL was not processed";
+        ASSERT_FALSE(gPortsOrch->getPort(portName, port));
         ASSERT_FALSE(countersPgNameMap.hget("", portName + ":0", dummy));
         ASSERT_FALSE(countersPgPortMap.hget("", sai_serialize_object_id(pgOid), dummy));
         ASSERT_FALSE(countersPgIndexMap.hget("", sai_serialize_object_id(pgOid), dummy));
+
+        // The VS switch is shared by the suite; put Ethernet0 back.
+        auto it = ports.find(portName);
+        ASSERT_NE(it, ports.end());
+        entries.push_back({portName, SET_COMMAND, it->second});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        entries.clear();
+
+        Port readded;
+        ASSERT_TRUE(gPortsOrch->getPort(portName, readded));
+        ASSERT_NE(readded.m_port_id, SAI_NULL_OBJECT_ID);
+        ASSERT_GT(readded.m_priority_group_ids.size(), 0u);
     }
 
     /*
