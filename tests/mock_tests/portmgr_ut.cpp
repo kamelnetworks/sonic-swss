@@ -93,6 +93,125 @@ namespace portmgr_ut
         ASSERT_EQ("up", value_opt.get());
     }
 
+    // kamelnetworks/sonic-buildimage#284: portmgrd and teammgrd both used to
+    // raise a LAG member. If portmgrd won the race, Linux refused the first
+    // team enslave with EBUSY ("Device EthernetN is up. Set it down before
+    // adding it as a team port"). Leave the kernel link down for configured
+    // members; teammgrd applies the admin status after enslaving.
+    TEST_F(PortMgrTest, ConfiguredLagMemberUpIsLeftToTeamMgr)
+    {
+        Table state_port_table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        Table app_port_table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table cfg_port_table(m_config_db.get(), CFG_PORT_TABLE_NAME);
+        Table cfg_lag_member_table(m_config_db.get(), CFG_LAG_MEMBER_TABLE_NAME);
+
+        cfg_port_table.set("Ethernet0", {
+            {"speed", "100000"},
+            {"index", "1"},
+            {"admin_status", "up"}
+        });
+        state_port_table.set("Ethernet0", {
+            {"state", "ok"}
+        });
+        cfg_lag_member_table.set("PortChannel0001|Ethernet0", {});
+
+        mockCallArgs.clear();
+        mockCmdReturn = 0;
+        mockCmdStdcout = "";
+        m_portMgr->addExistingData(&cfg_port_table);
+        m_portMgr->doTask();
+
+        // MTU is still applied, but the netdev is not brought up.
+        bool mtu_seen = false;
+        bool up_seen = false;
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd == "/sbin/ip link set dev \"Ethernet0\" mtu \"9100\"")
+            {
+                mtu_seen = true;
+            }
+            if (cmd == "/sbin/ip link set dev \"Ethernet0\" up")
+            {
+                up_seen = true;
+            }
+        }
+        EXPECT_TRUE(mtu_seen) << "member MTU was not applied";
+        EXPECT_FALSE(up_seen) << "unenslaved member was raised";
+
+        // orchagent still sees the configured admin state.
+        std::vector<FieldValueTuple> values;
+        ASSERT_TRUE(app_port_table.get("Ethernet0", values));
+        auto value_opt = swss::fvsGetValue(values, "admin_status", true);
+        ASSERT_TRUE(value_opt);
+        EXPECT_EQ("up", value_opt.get());
+    }
+
+    // A member that is already enslaved by its configured LAG is not created
+    // by teammgrd again when the CLI changes its admin state. portmgrd must
+    // still apply admin up to the kernel netdev in that case.
+    TEST_F(PortMgrTest, EnslavedLagMemberAdminUpIsApplied)
+    {
+        Table state_port_table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        Table app_port_table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table cfg_port_table(m_config_db.get(), CFG_PORT_TABLE_NAME);
+        Table cfg_lag_member_table(m_config_db.get(), CFG_LAG_MEMBER_TABLE_NAME);
+
+        cfg_lag_member_table.set("PortChannel0001|Ethernet0", {});
+        state_port_table.set("Ethernet0", {
+            {"state", "ok"}
+        });
+        cfg_port_table.set("Ethernet0", {
+            {"speed", "100000"},
+            {"index", "1"},
+            {"admin_status", "down"}
+        });
+
+        mockCallArgs.clear();
+        mockCmdReturn = 0;
+        mockCmdStdcout = "";
+        m_portMgr->addExistingData(&cfg_port_table);
+        m_portMgr->doTask();
+
+        // admin down is applied as before.
+        bool down_seen = false;
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd == "/sbin/ip link set dev \"Ethernet0\" down")
+            {
+                down_seen = true;
+            }
+        }
+        ASSERT_TRUE(down_seen) << "admin down was not applied";
+
+        // The member is still enslaved by its configured LAG. An admin up from
+        // the CLI must reach the kernel; teammgrd ignores an already-enslaved
+        // member, so deferring here would leave it down permanently.
+        mockCallArgs.clear();
+        mockCmdReturn = 0;
+        mockCmdStdcout = "1: Ethernet0: <BROADCAST,MULTICAST,UP> mtu 9100 master PortChannel0001 state UP mode DEFAULT group default qlen 1000";
+        cfg_port_table.set("Ethernet0", {
+            {"admin_status", "up"}
+        });
+        m_portMgr->addExistingData(&cfg_port_table);
+        m_portMgr->doTask();
+
+        bool up_seen = false;
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd == "/sbin/ip link set dev \"Ethernet0\" up")
+            {
+                up_seen = true;
+            }
+        }
+        EXPECT_TRUE(up_seen) << "admin up on an enslaved LAG member was deferred";
+
+        std::vector<FieldValueTuple> values;
+        ASSERT_TRUE(app_port_table.get("Ethernet0", values));
+        auto value_opt = swss::fvsGetValue(values, "admin_status", true);
+        ASSERT_TRUE(value_opt);
+        EXPECT_EQ("up", value_opt.get());
+    }
+
     // kamelnetworks/sonic-buildimage#12: the kernel refuses to change the MTU
     // of a PortChannel member (RTNETLINK answers: Operation not permitted).
     // portmgrd used to throw on that and supervisord then took the whole swss
