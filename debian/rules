@@ -65,3 +65,7 @@ override_dh_auto_clean:
 
 override_dh_strip:
 	dh_strip --dbg-package=swss-dbg
+
+# TEST-TRAIN DIAGNOSTIC ONLY (not for merge): print mock-test logs on failure.
+override_dh_auto_test:
+	dh_auto_test || { for f in $$(find tests -name '*.log' -newer configure); do echo "===== $$f"; grep -n -E 'FAILED|Failure|terminate|Segmentation|Aborted|core dumped' $$f | head -80; tail -25 $$f; done; false; }
