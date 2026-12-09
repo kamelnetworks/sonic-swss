@@ -62,6 +62,27 @@ struct Portal
         {
             crmOrch->getResAvailableCounters();
         }
+
+        static std::map<CrmResourceType, CrmOrch::CrmResourceEntry> &getMutableResourceMap(CrmOrch *crmOrch)
+        {
+            return crmOrch->m_resourcesMap;
+        }
+
+        static void checkCrmThresholds(CrmOrch *crmOrch)
+        {
+            crmOrch->checkCrmThresholds();
+        }
+
+        static void updateCrmCountersTable(CrmOrch *crmOrch)
+        {
+            crmOrch->updateCrmCountersTable();
+        }
+
+        static bool getCrmCounterValue(CrmOrch *crmOrch, const std::string &key,
+                                       const std::string &field, std::string &value)
+        {
+            return crmOrch->m_countersCrmTable->hget(key, field, value);
+        }
     };
 
     struct CoppOrchInternal
