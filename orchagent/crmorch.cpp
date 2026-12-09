@@ -1,4 +1,5 @@
 #include <sstream>
+#include <limits>
 #include <inttypes.h>
 
 #include "crmorch.h"
@@ -15,6 +16,13 @@
 #define CRM_THRESHOLD_HIGH_DEFAULT 85
 #define CRM_EXCEEDED_MSG_MAX 10
 #define CRM_ACL_RESOURCE_COUNT 256
+
+// SAI returns availability as uint32_t.  An invalid negative count is seen
+// here as a value above INT32_MAX; zero is a legitimate empty resource.
+static bool isValidCrmAvailableCount(uint32_t available)
+{
+    return available <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+}
 
 using namespace std;
 using namespace swss;
@@ -1101,6 +1109,12 @@ void CrmOrch::updateCrmCountersTable()
 
             for (const auto &cnt : res.countersMap)
             {
+                if (!isValidCrmAvailableCount(cnt.second.availableCounter))
+                {
+                    // Do not publish an underflowed / garbage availability.
+                    continue;
+                }
+
                 FieldValueTuple attr(i.first, to_string(cnt.second.availableCounter));
                 vector<FieldValueTuple> attrs = { attr };
                 m_countersCrmTable->set(cnt.first, attrs);
@@ -1133,17 +1147,24 @@ void CrmOrch::checkCrmThresholds()
             uint32_t percentageUtil = 0;
             string threshType = "";
 
+            if (!isValidCrmAvailableCount(cnt.availableCounter))
+            {
+                if (!res.invalidAvailableWarned)
+                {
+                    SWSS_LOG_WARN("%s has invalid available count (used %u free %u); skipping resource",
+                                  res.name.c_str(), cnt.usedCounter, cnt.availableCounter);
+                    res.invalidAvailableWarned = true;
+                }
+                continue;
+            }
+
             if (cnt.usedCounter != 0)
             {
-                uint32_t dvsr = cnt.usedCounter + cnt.availableCounter;
+                uint64_t dvsr = static_cast<uint64_t>(cnt.usedCounter) + cnt.availableCounter;
                 if (dvsr != 0)
                 {
-                    percentageUtil = (cnt.usedCounter * 100) / dvsr;
-                }
-                else
-                {
-                    SWSS_LOG_WARN("%s Exception occurred (div by Zero): Used count %u free count %u",
-                                  res.name.c_str(), cnt.usedCounter, cnt.availableCounter);
+                    percentageUtil = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(cnt.usedCounter) * 100) / dvsr);
                 }
             }
 

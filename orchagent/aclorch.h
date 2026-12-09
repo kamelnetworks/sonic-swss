@@ -340,6 +340,8 @@ public:
     virtual bool disableCounter();
 
     sai_status_t getLastSaiStatus() const { return m_lastSaiStatus; }
+    void setLogCreateFailure(bool enabled) { m_logCreateFailure = enabled; }
+    bool shouldLogCreateFailure() const { return m_logCreateFailure; }
 
     string getId() const;
     string getTableId() const;
@@ -400,6 +402,7 @@ protected:
     vector<AclRangeConfig> m_rangeConfig;
     vector<AclRange*> m_ranges;
     sai_status_t m_lastSaiStatus = SAI_STATUS_SUCCESS;
+    bool m_logCreateFailure = true;
 
     std::map<std::string, std::string> m_pendingIpFields;
     std::map<std::string, std::string> m_pendingIpMasks;
@@ -715,6 +718,7 @@ private:
 
     void removeAllAclTableStatus();
     void removeAllAclRuleStatus();
+    bool shouldLogAclRuleFailure(const string &key, sai_status_t status);
 
     map<sai_object_id_t, AclTable> m_AclTables;
     // TODO: Move all ACL tables into one map: name -> instance
@@ -735,6 +739,10 @@ private:
     set<string> m_egrSetDscpRef;
     map<uint16_t, set<string>> m_metadataEgrDscpRule;
     map<string, uint16_t> m_egrDscpRuleMetadata;
+    /* Last SAI status logged for each ACL rule, so a retrying rule logs once. */
+    map<string, sai_status_t> m_aclRuleFailureLog;
+    /* Rules waiting for their VLAN_ID match target to exist, logged once. */
+    set<string> m_aclRuleWaitingForVlan;
 
     acl_capabilities_t m_aclCapabilities;
     acl_action_enum_values_capabilities_t m_aclEnumActionCapabilities;
