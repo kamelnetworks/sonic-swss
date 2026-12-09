@@ -31,13 +31,26 @@ namespace portmgr_ut
                 "STATE_DB", 0);
         }
 
+        void resetMockExec()
+        {
+            mockCallArgs.clear();
+            mockCmdReturn = 0;
+            mockCmdStdcout.clear();
+        }
+
         virtual void SetUp() override
         {
             ::testing_db::reset();
+            resetMockExec();
             vector<string> cfg_port_tables = {
                 CFG_PORT_TABLE_NAME,
             };
             m_portMgr.reset(new PortMgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_port_tables));
+        }
+
+        virtual void TearDown() override
+        {
+            resetMockExec();
         }
     };
 
@@ -144,6 +157,8 @@ namespace portmgr_ut
         auto value_opt = swss::fvsGetValue(values, "admin_status", true);
         ASSERT_TRUE(value_opt);
         EXPECT_EQ("up", value_opt.get());
+
+        resetMockExec();
     }
 
     // A member that is already enslaved by its configured LAG is not created
@@ -210,6 +225,8 @@ namespace portmgr_ut
         auto value_opt = swss::fvsGetValue(values, "admin_status", true);
         ASSERT_TRUE(value_opt);
         EXPECT_EQ("up", value_opt.get());
+
+        resetMockExec();
     }
 
     // kamelnetworks/sonic-buildimage#12: the kernel refuses to change the MTU
