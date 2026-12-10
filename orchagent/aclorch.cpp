@@ -5974,6 +5974,7 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             if (invalidPriority)
             {
                 // Treat invalid priority as invalid entry: skip processing this rule
+                m_aclRuleWaitingForVlan.erase(table_id + "|" + rule_id);
                 it = consumer.m_toSync.erase(it);
                 continue;
             }
@@ -5993,6 +5994,7 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
         else
         {
             SWSS_LOG_ERROR("Unknown operation type %s for ACL rule %s", op.c_str(), key.c_str());
+            m_aclRuleWaitingForVlan.erase(table_id + "|" + rule_id);
             it = consumer.m_toSync.erase(it);
             continue;
         }
@@ -6088,6 +6090,7 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
         {
             bool bAllAttributesOk = true;
             shared_ptr<AclRule> newRule;
+            const string failure_key = table_id + "|" + rule_id;
 
             // Get the ACL table OID
             sai_object_id_t table_oid = getTableById(table_id);
@@ -6095,6 +6098,7 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             /* ACL table is not yet created or ACL table is a control plane table */
             if (table_oid == SAI_NULL_OBJECT_ID)
             {
+                m_aclRuleWaitingForVlan.erase(failure_key);
 
                 /* Skip the control plane rules */
                 if (m_ctrlAclTables.find(table_id) != m_ctrlAclTables.end())
@@ -6107,6 +6111,22 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                 SWSS_LOG_INFO("Wait for ACL table %s to be created", table_id.c_str());
                 it++;
                 continue;
+            }
+
+            auto waiting = m_aclRuleWaitingForVlan.find(failure_key);
+            if (waiting != m_aclRuleWaitingForVlan.end())
+            {
+                // A changed rule or a new table gets its own SAI attempt.
+                const auto &wait = waiting->second;
+                if (wait.tableOid == table_oid && wait.fields == kfvFieldsValues(t))
+                {
+                    Port vlan;
+                    if (!gPortsOrch->getVlanByVlanId(wait.vlanId, vlan))
+                    {
+                        continue;
+                    }
+                }
+                m_aclRuleWaitingForVlan.erase(waiting);
             }
 
             auto type = m_AclTables[table_oid].type.getName();
@@ -6239,28 +6259,6 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             // validate and create ACL rule
             if (bAllAttributesOk && newRule->processPendingIpFields() && newRule->validate())
             {
-                string failure_key = table_id + "|" + rule_id;
-
-                /* A VLAN_ID match is only programmable once that VLAN exists.
-                 * Keep the task in m_toSync so a later VLAN creation lets it
-                 * install, but log the wait only once. */
-                if (bHasVlanId)
-                {
-                    Port vlan;
-                    if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
-                    {
-                        if (m_aclRuleWaitingForVlan.insert(failure_key).second)
-                        {
-                            SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
-                                    rule_id.c_str(), table_id.c_str(), matchedVlanId);
-                        }
-                        setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
-                        it++;
-                        continue;
-                    }
-                    m_aclRuleWaitingForVlan.erase(failure_key);
-                }
-
                 /* doAclRuleTask logs one verdict per failure episode below;
                  * suppress the lower layers' duplicate error lines. */
                 newRule->setLogCreateFailure(false);
@@ -6274,12 +6272,28 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                 {
                     setAclRuleStatus(table_id, rule_id, AclObjectStatus::ACTIVE);
                     m_aclRuleFailureLog.erase(failure_key);
-                    m_aclRuleWaitingForVlan.erase(failure_key);
                     it = consumer.m_toSync.erase(it);
                 }
                 else
                 {
                     status = newRule->getLastSaiStatus();
+
+                    // A VLAN_ID packet-tag match can work without a local VLAN.
+                    // Only a failed SAI entry create can trigger the wait.
+                    if (status != SAI_STATUS_SUCCESS && bHasVlanId)
+                    {
+                        Port vlan;
+                        if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
+                        {
+                            m_aclRuleWaitingForVlan.emplace(failure_key,
+                                    AclRuleVlanWait{matchedVlanId, table_oid, kfvFieldsValues(t)});
+                            SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
+                                    rule_id.c_str(), table_id.c_str(), matchedVlanId);
+                            setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                            continue;
+                        }
+                    }
+
                     if (isSaiStatusResourceFull(status))
                     {
                         /* Park resource-exhaustion failures in the retry cache.
@@ -6335,8 +6349,7 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             }
             else
             {
-                m_aclRuleFailureLog.erase(table_id + "|" + rule_id);
-                m_aclRuleWaitingForVlan.erase(table_id + "|" + rule_id);
+                m_aclRuleFailureLog.erase(failure_key);
                 it = consumer.m_toSync.erase(it);
                 // Mark the rule inactive if the configuration is invalid
                 setAclRuleStatus(table_id, rule_id, AclObjectStatus::INACTIVE);

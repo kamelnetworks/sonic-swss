@@ -715,37 +715,78 @@ namespace aclorch_rule_test
             gPortsOrch->addExistingData(&vlan_table);
             static_cast<Orch *>(gPortsOrch)->doTask();
         }
+
+        void queueRule(Consumer &consumer, const string &priority)
+        {
+            consumer.addToSync({
+                {
+                    acl_table + "|" + acl_rule,
+                    SET_COMMAND,
+                    {
+                        { RULE_PRIORITY, priority },
+                        { MATCH_VLAN_ID, "921" },
+                        { ACTION_PACKET_ACTION, PACKET_ACTION_DROP }
+                    }
+                }
+            });
+        }
     };
 
     TEST_F(AclVlanDependencyTest, RuleWaitsForVlanThenInstalls)
     {
-        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry).Times(0);
+        /* SAI must be tried first: some platforms accept OUTER_VLAN_ID for a
+         * VLAN that is not configured. When SAI rejects it, remember the VLAN
+         * dependency and do not call SAI again until the VLAN exists. */
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .Times(1)
+            .WillOnce(Return(SAI_STATUS_INVALID_PARAMETER));
 
         auto consumer = unique_ptr<Consumer>(new Consumer(
             new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
             gAclOrch, CFG_ACL_RULE_TABLE_NAME));
-        consumer->addToSync({
-            {
-                acl_table + "|" + acl_rule,
-                SET_COMMAND,
-                {
-                    { RULE_PRIORITY, "9999" },
-                    { MATCH_VLAN_ID, "921" },
-                    { ACTION_PACKET_ACTION, PACKET_ACTION_DROP }
-                }
-            }
-        });
+        queueRule(*consumer, "9999");
 
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
         ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule));
         ASSERT_EQ(consumer->m_toSync.size(), 1u);
 
+        // A second pass while the VLAN is absent must leave the call count at one.
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
         addVlan(921);
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getVlanByVlanId(921, vlan));
 
         EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
             .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid), Return(SAI_STATUS_SUCCESS)));
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
         ASSERT_TRUE(gAclOrch->getAclRule(acl_table, acl_rule));
         ASSERT_TRUE(consumer->m_toSync.empty());
+    }
+
+    TEST_F(AclVlanDependencyTest, UpdatedRuleIsTriedWhileVlanIsMissing)
+    {
+        auto consumer = unique_ptr<Consumer>(new Consumer(
+            new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
+            gAclOrch, CFG_ACL_RULE_TABLE_NAME));
+
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .WillOnce(Return(SAI_STATUS_INVALID_PARAMETER));
+        queueRule(*consumer, "9999");
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
+        // Changing the rule gives SAI another chance to accept the same VLAN ID.
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid), Return(SAI_STATUS_SUCCESS)));
+        queueRule(*consumer, "9998");
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+
+        auto installed = gAclOrch->getAclRule(acl_table, acl_rule);
+        ASSERT_NE(installed, nullptr);
+        EXPECT_EQ(installed->getPriority(), 9998u);
+        EXPECT_TRUE(consumer->m_toSync.empty());
     }
 }

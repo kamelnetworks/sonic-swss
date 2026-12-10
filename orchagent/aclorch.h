@@ -741,8 +741,13 @@ private:
     map<string, uint16_t> m_egrDscpRuleMetadata;
     /* Last SAI status logged for each ACL rule, so a retrying rule logs once. */
     map<string, sai_status_t> m_aclRuleFailureLog;
-    /* Rules waiting for their VLAN_ID match target to exist, logged once. */
-    set<string> m_aclRuleWaitingForVlan;
+    struct AclRuleVlanWait
+    {
+        sai_vlan_id_t vlanId;
+        sai_object_id_t tableOid;
+        vector<FieldValueTuple> fields;
+    };
+    map<string, AclRuleVlanWait> m_aclRuleWaitingForVlan;
 
     acl_capabilities_t m_aclCapabilities;
     acl_action_enum_values_capabilities_t m_aclEnumActionCapabilities;
