@@ -10,6 +10,7 @@
 #include "mock_table.h"
 #include "notifier.h"
 #include "mock_sai_bridge.h"
+#include "mock_sai_capability_wrap.h"
 #define private public
 #include "pfcactionhandler.h"
 #include "switchorch.h"
@@ -7841,6 +7842,158 @@ namespace portsorch_test
         // Now the field "max_priority_groups" is set
         stateDbSet = stateTable.hget("Ethernet0", "max_priority_groups", value);
         ASSERT_TRUE(stateDbSet);
+    }
+
+    struct SubPortHostifTagTest : PortsOrchTest
+    {
+        Port parent;
+        vector<int32_t> tagModes;
+        sai_redis_communication_mode_t oldMode = gRedisCommunicationMode;
+        unique_ptr<StpOrch> stpOrch;
+
+        void SetUp() override
+        {
+            PortsOrchTest::SetUp();
+            if (HasFatalFailure())
+            {
+                return;
+            }
+
+            Table portTable(m_app_db.get(), APP_PORT_TABLE_NAME);
+            for (const auto &entry : defaultPortList)
+            {
+                portTable.set(entry.first, entry.second);
+            }
+            portTable.set("PortConfigDone", {{"count", to_string(defaultPortList.size())}});
+            portTable.set("PortInitDone", {});
+            gPortsOrch->addExistingData(&portTable);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+
+            ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", parent));
+            ASSERT_NE(parent.m_hif_id, SAI_NULL_OBJECT_ID);
+            gRedisCommunicationMode = SAI_REDIS_COMMUNICATION_MODE_REDIS_SYNC;
+        }
+
+        void TearDown() override
+        {
+            gRedisCommunicationMode = oldMode;
+            if (stpOrch)
+            {
+                gStpOrch = nullptr;
+                stpOrch.reset();
+            }
+            if (gPortsOrch && !HasFatalFailure())
+            {
+                cleanupPorts(gPortsOrch);
+            }
+            PortsOrchTest::TearDown();
+        }
+
+        auto captureHostifTags(sai_status_t originalStatus = SAI_STATUS_SUCCESS)
+        {
+            auto setAttribute = sai_hostif_api->set_hostif_attribute;
+            auto spy = SpyOn<SAI_API_HOSTIF, SAI_OBJECT_TYPE_HOSTIF>(&sai_hostif_api->set_hostif_attribute);
+            spy->callFake([this, setAttribute, originalStatus](sai_object_id_t id, const sai_attribute_t *attr)
+            {
+                if (attr->id == SAI_HOSTIF_ATTR_VLAN_TAG)
+                {
+                    EXPECT_EQ(id, parent.m_hif_id);
+                    tagModes.push_back(attr->value.s32);
+                    return attr->value.s32 == SAI_HOSTIF_VLAN_TAG_ORIGINAL ? originalStatus : SAI_STATUS_SUCCESS;
+                }
+                return setAttribute(id, attr);
+            });
+            return spy;
+        }
+    };
+
+    TEST_F(SubPortHostifTagTest, FirstSubPortUsesOriginalAndLastRemovalRestoresStrip)
+    {
+        gRedisCommunicationMode = SAI_REDIS_COMMUNICATION_MODE_REDIS_ASYNC;
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard capability(
+            [](sai_object_id_t, sai_object_type_t objectType, sai_attr_id_t attrId, sai_s32_list_t *values)
+            {
+                EXPECT_EQ(objectType, SAI_OBJECT_TYPE_HOSTIF);
+                EXPECT_EQ(attrId, SAI_HOSTIF_ATTR_VLAN_TAG);
+                values->list[0] = SAI_HOSTIF_VLAN_TAG_ORIGINAL;
+                values->count = 1;
+                return SAI_STATUS_SUCCESS;
+            });
+        auto spy = captureHostifTags();
+        Port subPort;
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "Ethernet0.100", "100"));
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "Ethernet0.200", "200"));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("Ethernet0.100"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_ORIGINAL}));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("Ethernet0.200"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_ORIGINAL, SAI_HOSTIF_VLAN_TAG_STRIP}));
+    }
+
+    TEST_F(SubPortHostifTagTest, RejectedOriginalFallsBackToKeep)
+    {
+        auto spy = captureHostifTags(SAI_STATUS_NOT_SUPPORTED);
+        Port subPort;
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "Ethernet0.100", "100"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_ORIGINAL, SAI_HOSTIF_VLAN_TAG_KEEP}));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("Ethernet0.100"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_ORIGINAL, SAI_HOSTIF_VLAN_TAG_KEEP,
+                                           SAI_HOSTIF_VLAN_TAG_STRIP}));
+    }
+
+    TEST_F(SubPortHostifTagTest, AsyncModeUsesKeepWithoutAdvertisedOriginal)
+    {
+        gRedisCommunicationMode = SAI_REDIS_COMMUNICATION_MODE_REDIS_ASYNC;
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard capability(
+            [](sai_object_id_t, sai_object_type_t objectType, sai_attr_id_t attrId, sai_s32_list_t *values)
+            {
+                EXPECT_EQ(objectType, SAI_OBJECT_TYPE_HOSTIF);
+                EXPECT_EQ(attrId, SAI_HOSTIF_ATTR_VLAN_TAG);
+                values->list[0] = SAI_HOSTIF_VLAN_TAG_KEEP;
+                values->count = 1;
+                return SAI_STATUS_SUCCESS;
+            });
+        auto spy = captureHostifTags();
+        Port subPort;
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "Ethernet0.100", "100"));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("Ethernet0.100"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_KEEP, SAI_HOSTIF_VLAN_TAG_STRIP}));
+    }
+
+    TEST_F(SubPortHostifTagTest, BridgeKeepsTagsUntilItIsRemoved)
+    {
+        vector<string> stpTables;
+        stpOrch = make_unique<StpOrch>(m_app_db.get(), m_state_db.get(), stpTables);
+        gStpOrch = stpOrch.get();
+
+        auto spy = captureHostifTags();
+        Port subPort;
+        ASSERT_TRUE(gPortsOrch->addBridgePort(parent));
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "Ethernet0.100", "100"));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("Ethernet0.100"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_KEEP}));
+
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "Ethernet0.200", "200"));
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", parent));
+        ASSERT_TRUE(gPortsOrch->removeBridgePort(parent));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("Ethernet0.200"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_KEEP, SAI_HOSTIF_VLAN_TAG_ORIGINAL,
+                                           SAI_HOSTIF_VLAN_TAG_STRIP}));
+    }
+
+    TEST_F(SubPortHostifTagTest, LagMemberInheritsOriginalAndRestoresStripWhenItLeaves)
+    {
+        auto spy = captureHostifTags();
+        ASSERT_TRUE(gPortsOrch->addLag("PortChannel1", 0, 0));
+        Port lag, subPort;
+        ASSERT_TRUE(gPortsOrch->addSubPort(subPort, "PortChannel1.100", "100"));
+        ASSERT_TRUE(gPortsOrch->getPort("PortChannel1", lag));
+        ASSERT_TRUE(gPortsOrch->addLagMember(lag, parent, "enabled"));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_ORIGINAL}));
+        ASSERT_TRUE(gPortsOrch->removeLagMember(lag, parent));
+        ASSERT_TRUE(gPortsOrch->removeSubPort("PortChannel1.100"));
+        ASSERT_TRUE(gPortsOrch->getPort("PortChannel1", lag));
+        ASSERT_TRUE(gPortsOrch->removeLag(lag));
+        EXPECT_EQ(tagModes, (vector<int32_t>{SAI_HOSTIF_VLAN_TAG_ORIGINAL, SAI_HOSTIF_VLAN_TAG_STRIP}));
     }
 
     struct PortsOrchNegativeTests : PortsOrchTest

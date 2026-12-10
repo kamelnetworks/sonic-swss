@@ -80,6 +80,7 @@ extern EvpnMhOrch *gEvpnMhOrch;
 extern event_handle_t g_events_handle;
 extern bool isVoqChassisDbInUse();
 extern bool gMultiAsicVoq;
+extern sai_redis_communication_mode_t gRedisCommunicationMode;
 
 // defines ------------------------------------------------------------------------------------------------------------
 
@@ -464,6 +465,16 @@ static char* hostif_vlan_tag[] = {
     [SAI_HOSTIF_VLAN_TAG_KEEP]      = "SAI_HOSTIF_VLAN_TAG_KEEP",
     [SAI_HOSTIF_VLAN_TAG_ORIGINAL]  = "SAI_HOSTIF_VLAN_TAG_ORIGINAL"
 };
+
+static sai_hostif_vlan_tag_t hostifVlanTagMode(const Port &port)
+{
+    if (port.m_bridge_port_id != SAI_NULL_OBJECT_ID)
+    {
+        return SAI_HOSTIF_VLAN_TAG_KEEP;
+    }
+
+    return port.m_child_ports.empty() ? SAI_HOSTIF_VLAN_TAG_STRIP : SAI_HOSTIF_VLAN_TAG_ORIGINAL;
+}
 
 const std::unordered_map<sai_port_error_status_t, std::string> PortOperErrorEvent::db_key_errors =
 {
@@ -2286,13 +2297,11 @@ bool PortsOrch::addSubPort(Port &port, const string &alias, const string &vlan, 
     }
     p.m_vlan_info.vlan_id = vlan_id;
 
-    // Change hostif vlan tag for the parent port only when a first subport is created
-    if (parentPort.m_child_ports.empty())
+    // A bridged parent already needs KEEP for VLAN switching.
+    if (parentPort.m_child_ports.empty() && parentPort.m_bridge_port_id == SAI_NULL_OBJECT_ID)
     {
-        if (!setHostIntfsStripTag(parentPort, SAI_HOSTIF_VLAN_TAG_KEEP))
+        if (!setHostIntfsStripTag(parentPort, SAI_HOSTIF_VLAN_TAG_ORIGINAL))
         {
-            SWSS_LOG_ERROR("Failed to set %s for hostif of port %s",
-                    hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_KEEP], parentPort.m_alias.c_str());
             return false;
         }
     }
@@ -2350,16 +2359,11 @@ bool PortsOrch::removeSubPort(const string &alias)
     m_portList.erase(it);
 
     // Restore hostif vlan tag for the parent port when the last subport is removed
-    if (parentPort.m_child_ports.empty())
+    if (parentPort.m_child_ports.empty() && parentPort.m_bridge_port_id == SAI_NULL_OBJECT_ID)
     {
-        if (parentPort.m_bridge_port_id == SAI_NULL_OBJECT_ID)
+        if (!setHostIntfsStripTag(parentPort, SAI_HOSTIF_VLAN_TAG_STRIP))
         {
-            if (!setHostIntfsStripTag(parentPort, SAI_HOSTIF_VLAN_TAG_STRIP))
-            {
-                SWSS_LOG_ERROR("Failed to set %s for hostif of port %s",
-                        hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_STRIP], parentPort.m_alias.c_str());
-                return false;
-            }
+            return false;
         }
     }
 
@@ -3259,7 +3263,7 @@ bool PortsOrch::getPortPvid(Port &port, sai_uint32_t &pvid)
     return true;
 }
 
-bool PortsOrch::setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t strip)
+bool PortsOrch::setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t mode)
 {
     SWSS_LOG_ENTER();
     vector<Port> portv;
@@ -3269,11 +3273,6 @@ bool PortsOrch::setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t strip)
         return true;
     }
 
-    /*
-     * Before SAI_HOSTIF_VLAN_TAG_ORIGINAL is supported by libsai from all asic vendors,
-     * the VLAN tag on hostif is explicitly controlled with SAI_HOSTIF_VLAN_TAG_STRIP &
-     * SAI_HOSTIF_VLAN_TAG_KEEP attributes.
-     */
     if (port.m_type == Port::PHY)
     {
         portv.push_back(port);
@@ -3288,17 +3287,49 @@ bool PortsOrch::setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t strip)
         return false;
     }
 
+    if (!portv.empty() && mode == SAI_HOSTIF_VLAN_TAG_ORIGINAL &&
+        gRedisCommunicationMode == SAI_REDIS_COMMUNICATION_MODE_REDIS_ASYNC)
+    {
+        // Async SETs cannot report SAI rejection. Require advertised support
+        // before asking syncd to program ORIGINAL in this mode.
+        int32_t modes[3];
+        sai_s32_list_t values = {3, modes};
+        const auto status = sai_query_attribute_enum_values_capability(
+                gSwitchId, SAI_OBJECT_TYPE_HOSTIF, SAI_HOSTIF_ATTR_VLAN_TAG, &values);
+        if (status != SAI_STATUS_SUCCESS ||
+            std::find(modes, modes + values.count, mode) == modes + values.count)
+        {
+            SWSS_LOG_WARN("SAI does not advertise ORIGINAL hostif VLAN tagging for %s (status %d), using KEEP",
+                          port.m_alias.c_str(), status);
+            mode = SAI_HOSTIF_VLAN_TAG_KEEP;
+        }
+    }
+
+    bool warned = false;
     for (const auto &p: portv)
     {
         sai_attribute_t attr;
         attr.id = SAI_HOSTIF_ATTR_VLAN_TAG;
-        attr.value.s32 = strip;
+        auto appliedMode = mode;
+        attr.value.s32 = appliedMode;
 
         sai_status_t status = sai_hostif_api->set_hostif_attribute(p.m_hif_id, &attr);
+        if (status != SAI_STATUS_SUCCESS && appliedMode == SAI_HOSTIF_VLAN_TAG_ORIGINAL)
+        {
+            if (!warned)
+            {
+                SWSS_LOG_WARN("SAI rejected ORIGINAL hostif VLAN tagging for %s (status %d), falling back to KEEP",
+                              p.m_alias.c_str(), status);
+                warned = true;
+            }
+            appliedMode = SAI_HOSTIF_VLAN_TAG_KEEP;
+            attr.value.s32 = appliedMode;
+            status = sai_hostif_api->set_hostif_attribute(p.m_hif_id, &attr);
+        }
         if (status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("Failed to set %s to host interface %s",
-                        hostif_vlan_tag[strip], p.m_alias.c_str());
+                        hostif_vlan_tag[appliedMode], p.m_alias.c_str());
             task_process_status handle_status = handleSaiSetStatus(SAI_API_HOSTIF, status);
             if (handle_status != task_success)
             {
@@ -3306,7 +3337,7 @@ bool PortsOrch::setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t strip)
             }
         }
         SWSS_LOG_NOTICE("Set %s to host interface: %s",
-                        hostif_vlan_tag[strip], p.m_alias.c_str());
+                        hostif_vlan_tag[appliedMode], p.m_alias.c_str());
     }
 
     return true;
@@ -8218,10 +8249,9 @@ bool PortsOrch::removeBridgePort(Port &port)
         }
     }
 
-    if (!setHostIntfsStripTag(port, SAI_HOSTIF_VLAN_TAG_STRIP))
+    const auto tagMode = port.m_child_ports.empty() ? SAI_HOSTIF_VLAN_TAG_STRIP : SAI_HOSTIF_VLAN_TAG_ORIGINAL;
+    if (!setHostIntfsStripTag(port, tagMode))
     {
-        SWSS_LOG_ERROR("Failed to set %s for hostif of port %s",
-                hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_STRIP], port.m_alias.c_str());
         return false;
     }
     
@@ -9110,12 +9140,13 @@ bool PortsOrch::addLagMember(Port &lag, Port &port, string member_status)
 
     m_portList[lag.m_alias] = lag;
 
-    if ((lag.m_bridge_port_id > 0)||(!lag.m_child_ports.empty()))
+    const auto tagMode = hostifVlanTagMode(lag);
+    if (tagMode != SAI_HOSTIF_VLAN_TAG_STRIP)
     {
-        if (!setHostIntfsStripTag(port, SAI_HOSTIF_VLAN_TAG_KEEP))
+        if (!setHostIntfsStripTag(port, tagMode))
         {
             SWSS_LOG_ERROR("Failed to set %s for hostif of port %s which is in LAG %s",
-                    hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_KEEP], port.m_alias.c_str(), lag.m_alias.c_str());
+                    hostif_vlan_tag[tagMode], port.m_alias.c_str(), lag.m_alias.c_str());
             return false;
         }
     }
@@ -9158,12 +9189,13 @@ bool PortsOrch::removeLagMember(Port &lag, Port &port)
     lag.m_members.erase(port.m_alias);
     m_portList[lag.m_alias] = lag;
 
-    if ((lag.m_bridge_port_id > 0)||(!lag.m_child_ports.empty()))
+    if (hostifVlanTagMode(lag) != SAI_HOSTIF_VLAN_TAG_STRIP)
     {
-        if (!setHostIntfsStripTag(port, SAI_HOSTIF_VLAN_TAG_STRIP))
+        const auto tagMode = hostifVlanTagMode(port);
+        if (!setHostIntfsStripTag(port, tagMode))
         {
             SWSS_LOG_ERROR("Failed to set %s for hostif of port %s which is leaving LAG %s",
-                    hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_STRIP], port.m_alias.c_str(), lag.m_alias.c_str());
+                    hostif_vlan_tag[tagMode], port.m_alias.c_str(), lag.m_alias.c_str());
             return false;
         }
     }
