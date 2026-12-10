@@ -835,12 +835,12 @@ bool NbrMgr::delKernelNeigh(string odev, IpAddress ip_addr)
 
     if(ip_addr.isV4())
     {
-        cmd = string("") + IP_CMD + " neigh del " + ip_str + " dev " + odev;
+        cmd = string("") + IP_CMD + " neigh del " + ip_str + " dev " + odev + " 2>&1";
         SWSS_LOG_NOTICE("IPv4 Nbr Del cmd: %s",cmd.c_str());
     }
     else
     {
-        cmd = string("") + IP_CMD + " -6 neigh del " + ip_str + " dev " + odev;
+        cmd = string("") + IP_CMD + " -6 neigh del " + ip_str + " dev " + odev + " 2>&1";
         SWSS_LOG_NOTICE("IPv6 Nbr Del cmd: %s",cmd.c_str());
     }
 

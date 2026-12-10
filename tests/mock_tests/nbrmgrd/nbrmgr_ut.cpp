@@ -144,6 +144,11 @@ namespace nbrmgr_ut
             EXPECT_NE(consumer, nullptr);
             return consumer && !consumer->m_toSync.empty();
         }
+
+        bool deleteKernelNeighbor(swss::NbrMgr &nbrmgr, const std::string &ip)
+        {
+            return nbrmgr.delKernelNeigh("Ethernet0", swss::IpAddress(ip));
+        }
     };
 
     /*
@@ -282,35 +287,31 @@ namespace nbrmgr_ut
         nbrmgr.doTask();
 
         ASSERT_EQ(mockCallArgs.size(), 1u);
-        EXPECT_EQ("/sbin/ip -6 neigh del 2001:db8::1 dev Ethernet0", mockCallArgs[0]);
+        EXPECT_EQ("/sbin/ip -6 neigh del 2001:db8::1 dev Ethernet0 2>&1", mockCallArgs[0]);
         EXPECT_EQ(consumer->m_toSync.size(), 0u);
 
         // A later re-add must work after the kernel entry was removed.
         cfg_neigh_table.set("Ethernet0|2001:db8::1", {{"neigh", "00:11:22:33:44:66"}});
         nbrmgr.addExistingData(&cfg_neigh_table);
         nbrmgr.doTask();
-        EXPECT_EQ(capturedNeighborRequests.size(), 2u);
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        EXPECT_EQ(capturedNeighborRequests.back().state, NUD_PERMANENT);
     }
 
     TEST_F(NbrMgrTest, StaticNeighDelOfMissingEntryIsSuccess)
     {
         std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
-        swss::Table state_intf_table(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
-        state_intf_table.set("Ethernet0", {{"vrf", ""}});
-
-        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
-        auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME));
-        ASSERT_NE(consumer, nullptr);
+        swss::NbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
 
         mockCallArgs.clear();
         mockExecResult = 2;
         mockExecStdout = "RTNETLINK answers: No such file or directory";
-        consumer->addToSync({{"Ethernet0|2001:db8::2", DEL_COMMAND, {}}});
-        nbrmgr.doTask();
+        EXPECT_TRUE(deleteKernelNeighbor(nbrmgr, "192.0.2.2"));
+        EXPECT_TRUE(deleteKernelNeighbor(nbrmgr, "2001:db8::2"));
 
-        ASSERT_EQ(mockCallArgs.size(), 1u);
-        EXPECT_EQ("/sbin/ip -6 neigh del 2001:db8::2 dev Ethernet0", mockCallArgs[0]);
-        EXPECT_EQ(consumer->m_toSync.size(), 0u);
+        ASSERT_EQ(mockCallArgs.size(), 2u);
+        EXPECT_EQ("/sbin/ip neigh del 192.0.2.2 dev Ethernet0 2>&1", mockCallArgs[0]);
+        EXPECT_EQ("/sbin/ip -6 neigh del 2001:db8::2 dev Ethernet0 2>&1", mockCallArgs[1]);
     }
 
     TEST_F(NbrMgrTest, StaticNeighDelWhenInterfaceIsGoneDoesNotRunIp)

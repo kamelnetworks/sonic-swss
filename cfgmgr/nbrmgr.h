@@ -12,6 +12,10 @@
 
 using namespace std;
 
+namespace nbrmgr_ut {
+struct NbrMgrTest;
+}
+
 namespace swss {
 
 class NbrMgr : public Orch
@@ -23,6 +27,8 @@ public:
     bool isNeighRestoreDone();
 
 private:
+    friend struct nbrmgr_ut::NbrMgrTest;
+
     void reconcileNeighResolveTable(DBConnector *appDb);
     bool isIntfStateOk(const std::string &alias);
     bool setNeighbor(const std::string& alias, const IpAddress& ip, const MacAddress& mac);
