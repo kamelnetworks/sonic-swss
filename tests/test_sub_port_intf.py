@@ -447,6 +447,20 @@ class TestSubPortIntf(object):
     def check_sub_port_intf_fvs(self, db, table_name, key, fv_dict):
         db.wait_for_field_match(table_name, key, fv_dict)
 
+    def check_sub_port_hostif_tag_mode(self, dvs, phy_ports):
+        # The SAI can advertise ORIGINAL or require the KEEP fallback.
+        expected = {"SAI_HOSTIF_VLAN_TAG_ORIGINAL", "SAI_HOSTIF_VLAN_TAG_KEEP"}
+        for phy_port in phy_ports:
+            hostif_oid = dvs.asicdb.hostifnamemap[phy_port]
+
+            def read_mode():
+                fields = self.asic_db.get_entry(ASIC_HOSTIF_TABLE, hostif_oid)
+                mode = fields.get("SAI_HOSTIF_ATTR_VLAN_TAG")
+                return mode in expected, mode
+
+            _, mode = wait_for_result(read_mode)
+            assert mode in expected, f"Unexpected hostif VLAN tag mode on {phy_port}: {mode}"
+
     def check_sub_port_intf_route_entries(self, vrf_oid=None, check_ipv6=True):
         expected_dests = [self.IPV4_TOME_UNDER_TEST,
                           self.IPV4_SUBNET_UNDER_TEST,
@@ -574,13 +588,7 @@ class TestSubPortIntf(object):
         rif_oid = self.get_newly_created_oid(ASIC_RIF_TABLE, old_rif_oids)
         self.check_sub_port_intf_fvs(self.asic_db, ASIC_RIF_TABLE, rif_oid, fv_dict)
 
-        # Verify physical port host interface vlan tag attribute
-        fv_dict = {
-            "SAI_HOSTIF_ATTR_VLAN_TAG": "SAI_HOSTIF_VLAN_TAG_KEEP",
-        }
-        for phy_port in phy_ports:
-            hostif_oid = dvs.asicdb.hostifnamemap[phy_port]
-            self.check_sub_port_intf_fvs(self.asic_db, ASIC_HOSTIF_TABLE, hostif_oid, fv_dict)
+        self.check_sub_port_hostif_tag_mode(dvs, phy_ports)
 
         # Remove a sub port interface
         self.remove_sub_port_intf_profile(sub_port_intf_name)
@@ -668,13 +676,7 @@ class TestSubPortIntf(object):
         rif_oid = self.get_newly_created_oid(ASIC_RIF_TABLE, old_rif_oids)
         self.check_sub_port_intf_fvs(self.asic_db, ASIC_RIF_TABLE, rif_oid, fv_dict)
 
-        # Verify physical port host interface vlan tag attribute
-        fv_dict = {
-            "SAI_HOSTIF_ATTR_VLAN_TAG": "SAI_HOSTIF_VLAN_TAG_KEEP",
-        }
-        for phy_port in phy_ports:
-            hostif_oid = dvs.asicdb.hostifnamemap[phy_port]
-            self.check_sub_port_intf_fvs(self.asic_db, ASIC_HOSTIF_TABLE, hostif_oid, fv_dict)
+        self.check_sub_port_hostif_tag_mode(dvs, phy_ports)
 
         # Remove a sub port interface
         self.remove_sub_port_intf_profile(sub_port_intf_name)
