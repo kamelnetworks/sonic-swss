@@ -777,6 +777,36 @@ bool IntfMgr::isIntfStateOk(const string &alias)
     return false;
 }
 
+void IntfMgr::flushNeighborsForPrefix(const string &alias, const IpPrefix &ipPrefix)
+{
+    stringstream cmd;
+    string res;
+
+    /* A kernel address deletion does not remove neighbours learned on that
+     * prefix. Global IPv6 neighbours can therefore stay REACHABLE, keep their
+     * NEIGH_TABLE entries and pin the router interface reference count. Flush
+     * the kernel neighbours explicitly so neighsyncd emits the DEL events that
+     * let neighorch release the interface. */
+    cmd << IP_CMD;
+    if (!ipPrefix.isV4())
+    {
+        cmd << " -6";
+    }
+    cmd << " neigh flush to " << shellquote(ipPrefix.to_string())
+        << " dev " << shellquote(alias);
+
+    int ret = swss::exec(cmd.str(), res);
+    if (ret)
+    {
+        SWSS_LOG_WARN("Failed to flush neighbours for prefix %s on %s, rc %d",
+                      ipPrefix.to_string().c_str(), alias.c_str(), ret);
+        return;
+    }
+
+    SWSS_LOG_INFO("Flushed neighbours for prefix %s on %s",
+                  ipPrefix.to_string().c_str(), alias.c_str());
+}
+
 void IntfMgr::delIpv6LinkLocalNeigh(const string &alias)
 {
     vector<string> neighEntries;
@@ -1273,6 +1303,11 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
     else if (op == DEL_COMMAND)
     {
         setIntfIp(alias, "del", ip_prefix);
+
+        if (ip_prefix.getIp().getAddrScope() == IpAddress::AddrScope::GLOBAL_SCOPE)
+        {
+            flushNeighborsForPrefix(alias, ip_prefix);
+        }
 
         if (!ip_prefix.isV4() && ip_prefix.getIp().getAddrScope() == IpAddress::AddrScope::LINK_SCOPE)
         {

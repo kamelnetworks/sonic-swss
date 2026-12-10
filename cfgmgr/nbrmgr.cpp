@@ -528,7 +528,14 @@ void NbrMgr::doSetNeighTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            SWSS_LOG_NOTICE("Not yet implemented, key '%s'", kfvKey(t).c_str());
+            if (!delKernelNeigh(alias, ip))
+            {
+                SWSS_LOG_ERROR("Neigh entry delete failed for '%s'", kfvKey(t).c_str());
+            }
+            else
+            {
+                SWSS_LOG_NOTICE("Neigh entry deleted for '%s'", kfvKey(t).c_str());
+            }
         }
         else
         {
@@ -817,14 +824,23 @@ bool NbrMgr::delKernelNeigh(string odev, IpAddress ip_addr)
 
     string ip_str = ip_addr.to_string();
 
+    /* The interface can disappear before its NEIGH DEL is processed. There is
+     * no kernel entry left to remove in that case. */
+    if (if_nametoindex(odev.c_str()) == 0)
+    {
+        SWSS_LOG_INFO("Interface %s is gone, neighbour %s is already absent",
+                      odev.c_str(), ip_str.c_str());
+        return true;
+    }
+
     if(ip_addr.isV4())
     {
-        cmd = string("") + IP_CMD + " neigh del " + ip_str + " dev " + odev;
+        cmd = string("") + IP_CMD + " neigh del " + ip_str + " dev " + odev + " 2>&1";
         SWSS_LOG_NOTICE("IPv4 Nbr Del cmd: %s",cmd.c_str());
     }
     else
     {
-        cmd = string("") + IP_CMD + " -6 neigh del " + ip_str + " dev " + odev;
+        cmd = string("") + IP_CMD + " -6 neigh del " + ip_str + " dev " + odev + " 2>&1";
         SWSS_LOG_NOTICE("IPv6 Nbr Del cmd: %s",cmd.c_str());
     }
 
@@ -832,7 +848,18 @@ bool NbrMgr::delKernelNeigh(string odev, IpAddress ip_addr)
 
     if(ret)
     {
-        /* Just log error and return */
+        /* The entry may already be gone because the address was removed or a
+         * concurrent clear won the race. That is the desired end state, not a
+         * failure worth an ERR every poll. */
+        if (res.find("No such file or directory") != string::npos ||
+            res.find("Cannot find device") != string::npos ||
+            res.find("Cannot assign requested address") != string::npos)
+        {
+            SWSS_LOG_INFO("Neighbour %s on interface %s is already absent",
+                          ip_str.c_str(), odev.c_str());
+            return true;
+        }
+
         SWSS_LOG_ERROR("Failed to delete Nbr for %s, error: %d", ip_str.c_str(), ret);
         return false;
     }

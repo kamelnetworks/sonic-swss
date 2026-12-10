@@ -24,6 +24,7 @@ extern "C" {
 #include "orch.h"
 #include "dbconnector.h"
 #include "table.h"
+#include "return_code.h"
 
 using namespace std;
 using namespace swss;
@@ -831,6 +832,22 @@ bool isSaiStatusResourceFull(sai_status_t status)
            status == SAI_STATUS_TABLE_FULL ||
            status == SAI_STATUS_NO_MEMORY ||
            status == SAI_STATUS_NV_STORAGE_FULL;
+}
+
+bool isSaiStatusPermanentFailure(sai_status_t status)
+{
+    if (status == SAI_STATUS_INVALID_PARAMETER ||
+        status == SAI_STATUS_NOT_SUPPORTED ||
+        status == SAI_STATUS_NOT_IMPLEMENTED)
+    {
+        return true;
+    }
+
+    return SAI_RANGED_STATUS_IS_INVALID_ATTRIBUTE(status) ||
+           SAI_RANGED_STATUS_IS_INVALID_ATTR_VALUE(status) ||
+           SAI_RANGED_STATUS_IS_ATTR_NOT_IMPLEMENTED(status) ||
+           SAI_RANGED_STATUS_IS_ATTR_NOT_SUPPORTED(status) ||
+           SAI_RANGED_STATUS_IS_UNKNOWN_ATTRIBUTE(status);
 }
 
 /* Handling SAI failure. Request redis to invoke SAI failure dump */
