@@ -719,7 +719,12 @@ namespace aclorch_rule_test
 
     TEST_F(AclVlanDependencyTest, RuleWaitsForVlanThenInstalls)
     {
-        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry).Times(0);
+        /* SAI must be tried first: some platforms accept OUTER_VLAN_ID for a
+         * VLAN that is not configured. When SAI rejects it, remember the VLAN
+         * dependency and do not call SAI again until the VLAN exists. */
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .Times(1)
+            .WillOnce(Return(SAI_STATUS_INVALID_PARAMETER));
 
         auto consumer = unique_ptr<Consumer>(new Consumer(
             new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
@@ -736,6 +741,12 @@ namespace aclorch_rule_test
             }
         });
 
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
+        /* While the VLAN is absent the rule must wait without another SAI
+         * call. A second call here would not match any expectation. */
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
         ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule));
         ASSERT_EQ(consumer->m_toSync.size(), 1u);

@@ -6241,19 +6241,16 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
             {
                 string failure_key = table_id + "|" + rule_id;
 
-                /* A VLAN_ID match is only programmable once that VLAN exists.
-                 * Keep the task in m_toSync so a later VLAN creation lets it
-                 * install, but log the wait only once. */
-                if (bHasVlanId)
+                /* VLAN_ID is a packet-tag qualifier, so most SAIs accept it for
+                 * VLANs that are not configured on the switch. Only after SAI
+                 * rejects the rule do we treat a missing VLAN as a dependency
+                 * and keep retrying (without calling SAI again) until the VLAN
+                 * is created. */
+                if (bHasVlanId && m_aclRuleWaitingForVlan.count(failure_key))
                 {
                     Port vlan;
                     if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
                     {
-                        if (m_aclRuleWaitingForVlan.insert(failure_key).second)
-                        {
-                            SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
-                                    rule_id.c_str(), table_id.c_str(), matchedVlanId);
-                        }
                         setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
                         it++;
                         continue;
@@ -6280,6 +6277,27 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                 else
                 {
                     status = newRule->getLastSaiStatus();
+
+                    /* If SAI rejected the rule and its VLAN_ID is not
+                     * configured, remember the dependency and leave the task
+                     * pending. Later passes skip SAI until the VLAN exists. */
+                    if (bHasVlanId)
+                    {
+                        Port vlan;
+                        if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
+                        {
+                            if (m_aclRuleWaitingForVlan.insert(failure_key).second)
+                            {
+                                SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
+                                        rule_id.c_str(), table_id.c_str(), matchedVlanId);
+                            }
+                            setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                            it++;
+                            continue;
+                        }
+                        m_aclRuleWaitingForVlan.erase(failure_key);
+                    }
+
                     if (isSaiStatusResourceFull(status))
                     {
                         /* Park resource-exhaustion failures in the retry cache.
