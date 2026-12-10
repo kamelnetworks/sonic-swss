@@ -7893,7 +7893,7 @@ namespace portsorch_test
         {
             auto setAttribute = sai_hostif_api->set_hostif_attribute;
             auto spy = SpyOn<SAI_API_HOSTIF, SAI_OBJECT_TYPE_HOSTIF>(&sai_hostif_api->set_hostif_attribute);
-            spy->callFake([this, setAttribute, originalStatus](sai_object_id_t id, const sai_attribute_t *attr)
+            spy->callFake([this, setAttribute, originalStatus](sai_object_id_t id, const sai_attribute_t *attr) -> sai_status_t
             {
                 if (attr->id == SAI_HOSTIF_ATTR_VLAN_TAG)
                 {
