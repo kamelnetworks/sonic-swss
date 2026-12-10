@@ -6278,22 +6278,6 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                 {
                     status = newRule->getLastSaiStatus();
 
-                    // A VLAN_ID packet-tag match can work without a local VLAN.
-                    // Only a failed SAI entry create can trigger the wait.
-                    if (status != SAI_STATUS_SUCCESS && bHasVlanId)
-                    {
-                        Port vlan;
-                        if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
-                        {
-                            m_aclRuleWaitingForVlan.emplace(failure_key,
-                                    AclRuleVlanWait{matchedVlanId, table_oid, kfvFieldsValues(t)});
-                            SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
-                                    rule_id.c_str(), table_id.c_str(), matchedVlanId);
-                            setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
-                            continue;
-                        }
-                    }
-
                     if (isSaiStatusResourceFull(status))
                     {
                         /* Park resource-exhaustion failures in the retry cache.
@@ -6322,8 +6306,27 @@ void AclOrch::doAclRuleTask(Consumer &consumer)
                             setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
                             it++;
                         }
+                        continue;
                     }
-                    else if (isSaiStatusPermanentFailure(status))
+
+                    // A VLAN_ID packet-tag match can work without a local VLAN.
+                    // A missing VLAN can cause a permanent status such as
+                    // INVALID_PARAMETER. Keep these rules pending until VLAN creation.
+                    if (status != SAI_STATUS_SUCCESS && bHasVlanId)
+                    {
+                        Port vlan;
+                        if (!gPortsOrch->getVlanByVlanId(matchedVlanId, vlan))
+                        {
+                            m_aclRuleWaitingForVlan[failure_key] =
+                                    AclRuleVlanWait{matchedVlanId, table_oid, kfvFieldsValues(t)};
+                            SWSS_LOG_WARN("ACL rule %s in table %s waits for VLAN %u to be created",
+                                    rule_id.c_str(), table_id.c_str(), matchedVlanId);
+                            setAclRuleStatus(table_id, rule_id, AclObjectStatus::PENDING_CREATION);
+                            continue;
+                        }
+                    }
+
+                    if (isSaiStatusPermanentFailure(status))
                     {
                         if (shouldLogAclRuleFailure(failure_key, status))
                         {

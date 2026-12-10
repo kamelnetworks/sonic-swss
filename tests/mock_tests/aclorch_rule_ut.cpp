@@ -716,11 +716,11 @@ namespace aclorch_rule_test
             static_cast<Orch *>(gPortsOrch)->doTask();
         }
 
-        void queueRule(Consumer &consumer, const string &priority)
+        void queueRule(Consumer &consumer, const string &rule, const string &priority)
         {
             consumer.addToSync({
                 {
-                    acl_table + "|" + acl_rule,
+                    acl_table + "|" + rule,
                     SET_COMMAND,
                     {
                         { RULE_PRIORITY, priority },
@@ -744,7 +744,7 @@ namespace aclorch_rule_test
         auto consumer = unique_ptr<Consumer>(new Consumer(
             new swss::ConsumerStateTable(m_config_db.get(), CFG_ACL_RULE_TABLE_NAME, 1, 1),
             gAclOrch, CFG_ACL_RULE_TABLE_NAME));
-        queueRule(*consumer, "9999");
+        queueRule(*consumer, acl_rule, "9999");
 
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
         ASSERT_FALSE(gAclOrch->getAclRule(acl_table, acl_rule));
@@ -774,19 +774,59 @@ namespace aclorch_rule_test
 
         EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
             .WillOnce(Return(SAI_STATUS_INVALID_PARAMETER));
-        queueRule(*consumer, "9999");
+        queueRule(*consumer, acl_rule, "9999");
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
         ASSERT_EQ(consumer->m_toSync.size(), 1u);
 
         // Changing the rule gives SAI another chance to accept the same VLAN ID.
         EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
             .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid), Return(SAI_STATUS_SUCCESS)));
-        queueRule(*consumer, "9998");
+        queueRule(*consumer, acl_rule, "9998");
         static_cast<Orch *>(gAclOrch)->doTask(*consumer);
 
         auto installed = gAclOrch->getAclRule(acl_table, acl_rule);
         ASSERT_NE(installed, nullptr);
         EXPECT_EQ(installed->getPriority(), 9998u);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+    }
+
+    TEST_F(AclVlanDependencyTest, TableFullRuleRetriesAfterRemovalWithVlanStillMissing)
+    {
+        auto *cache = gAclOrch->getRetryCache(CFG_ACL_RULE_TABLE_NAME);
+        ASSERT_NE(cache, nullptr);
+        auto *consumer = dynamic_cast<Consumer *>(gAclOrch->getConsumerBase(CFG_ACL_RULE_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        Port vlan;
+        ASSERT_FALSE(gPortsOrch->getVlanByVlanId(921, vlan));
+
+        const string installedRule = "INSTALLED_RULE";
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid), Return(SAI_STATUS_SUCCESS)));
+        queueRule(*consumer, installedRule, "9998");
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_NE(gAclOrch->getAclRule(acl_table, installedRule), nullptr);
+
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .WillOnce(Return(SAI_STATUS_TABLE_FULL));
+        queueRule(*consumer, acl_rule, "9999");
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_EQ(gAclOrch->getAclRule(acl_table, acl_rule), nullptr);
+        ASSERT_EQ(cache->getRetryMap().count(acl_table + "|" + acl_rule), 1u);
+        ASSERT_TRUE(consumer->m_toSync.empty());
+
+        EXPECT_CALL(*mock_sai_acl_api, remove_acl_entry(acl_entry_oid))
+            .WillOnce(Return(SAI_STATUS_SUCCESS));
+        consumer->addToSync(KeyOpFieldsValuesTuple{acl_table + "|" + installedRule, DEL_COMMAND, {}});
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        ASSERT_EQ(gAclOrch->getAclRule(acl_table, installedRule), nullptr);
+        ASSERT_EQ(gAclOrch->retryToSync(CFG_ACL_RULE_TABLE_NAME), 1u);
+        ASSERT_TRUE(cache->getRetryMap().empty());
+        ASSERT_FALSE(gPortsOrch->getVlanByVlanId(921, vlan));
+
+        EXPECT_CALL(*mock_sai_acl_api, create_acl_entry)
+            .WillOnce(DoAll(SetArgPointee<0>(acl_entry_oid + 1), Return(SAI_STATUS_SUCCESS)));
+        static_cast<Orch *>(gAclOrch)->doTask(*consumer);
+        EXPECT_NE(gAclOrch->getAclRule(acl_table, acl_rule), nullptr);
         EXPECT_TRUE(consumer->m_toSync.empty());
     }
 }
