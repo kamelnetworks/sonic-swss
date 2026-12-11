@@ -14,9 +14,6 @@ using std::vector;
 extern sai_object_id_t gSwitchId;
 extern sai_debug_counter_api_t *sai_debug_counter_api;
 
-#define INGRESS_DROP_REASON_PREFIX_LENGTH 19 // "SAI_IN_DROP_REASON_"
-#define EGRESS_DROP_REASON_PREFIX_LENGTH  20 // "SAI_OUT_DROP_REASON_"
-
 const unordered_map<string, sai_in_drop_reason_t> DropCounter::ingress_drop_reason_lookup =
 {
     { L2_ANY,               SAI_IN_DROP_REASON_L2_ANY },
@@ -28,6 +25,7 @@ const unordered_map<string, sai_in_drop_reason_t> DropCounter::ingress_drop_reas
     { INGRESS_STP_FILTER,   SAI_IN_DROP_REASON_INGRESS_STP_FILTER },
     { FDB_UC_DISCARD,       SAI_IN_DROP_REASON_FDB_UC_DISCARD },
     { FDB_MC_DISCARD,       SAI_IN_DROP_REASON_FDB_MC_DISCARD },
+    { FDB_AND_BLACKHOLE_DISCARDS, SAI_IN_DROP_REASON_FDB_AND_BLACKHOLE_DISCARDS },
     { L2_LOOPBACK_FILTER,   SAI_IN_DROP_REASON_L2_LOOPBACK_FILTER },
     { EXCEEDS_L2_MTU,       SAI_IN_DROP_REASON_EXCEEDS_L2_MTU },
     { L3_ANY,               SAI_IN_DROP_REASON_L3_ANY },
@@ -311,32 +309,27 @@ unordered_set<string> DropCounter::getSupportedDropReasons(sai_debug_counter_att
         return {};
     }
 
+    // Publish only the SAI values that serializeDropReasons can program.
+    const unordered_set<int32_t> supported_values(supported_reasons,
+                                                  supported_reasons + drop_reason_list.count);
     unordered_set<string> supported_drop_reasons;
-    for (uint32_t i = 0; i < drop_reason_list.count; i++)
+    auto add_supported_reasons = [&](const auto& lookup)
     {
-        string drop_reason;
-        if (drop_reason_type == SAI_DEBUG_COUNTER_ATTR_IN_DROP_REASON_LIST)
+        for (const auto& reason : lookup)
         {
-            drop_reason = sai_serialize_ingress_drop_reason(static_cast<sai_in_drop_reason_t>(drop_reason_list.list[i]));
-            // in case of unsupported counter, enum value is returned as a str
-            if (drop_reason.length() < INGRESS_DROP_REASON_PREFIX_LENGTH)
+            if (supported_values.count(reason.second))
             {
-                continue;
+                supported_drop_reasons.emplace(reason.first);
             }
-            drop_reason = drop_reason.substr(INGRESS_DROP_REASON_PREFIX_LENGTH);
         }
-        else
-        {
-            drop_reason = sai_serialize_egress_drop_reason(static_cast<sai_out_drop_reason_t>(drop_reason_list.list[i]));
-            // in case of unsupported counter, enum value is returned as a str
-            if (drop_reason.length() < EGRESS_DROP_REASON_PREFIX_LENGTH)
-            {
-                continue;
-            }
-            drop_reason = drop_reason.substr(EGRESS_DROP_REASON_PREFIX_LENGTH);
-        }
-
-        supported_drop_reasons.emplace(drop_reason);
+    };
+    if (drop_reason_type == SAI_DEBUG_COUNTER_ATTR_IN_DROP_REASON_LIST)
+    {
+        add_supported_reasons(ingress_drop_reason_lookup);
+    }
+    else if (drop_reason_type == SAI_DEBUG_COUNTER_ATTR_OUT_DROP_REASON_LIST)
+    {
+        add_supported_reasons(egress_drop_reason_lookup);
     }
 
     return supported_drop_reasons;
