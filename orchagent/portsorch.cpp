@@ -4562,6 +4562,17 @@ void PortsOrch::deInitPort(string alias, sai_object_id_t port_id)
         removePortBufferQueueCounters(p, range, skip_host_tx_queue);
     }
 
+    if (!p.m_priority_group_ids.empty())
+    {
+        // Remove all PG name/port/index mappings for this port.  Do this
+        // regardless of the current flex-counter state: a warm restart or a
+        // counter configuration change can leave the maps in COUNTERS_DB
+        // while the PG flex counters are disabled, and DPB must still not
+        // leave entries for a port that no longer exists.
+        auto maxPgNumber = static_cast<uint32_t>(p.m_priority_group_ids.size());
+        deletePortBufferPgCounters(p, 0, maxPgNumber-1);
+    }
+
     /* remove port from flex_counter_table for updating counters  */
     auto flex_counters_orch = gDirectory.get<FlexCounterOrch*>();
     if ((flex_counters_orch->getPortCountersState()))
@@ -4606,13 +4617,6 @@ void PortsOrch::deInitPort(string alias, sai_object_id_t port_id)
         // Remove the Port Queues from COUNTERS_DB
         auto maxQueueNumber = static_cast<uint32_t>(p.m_queue_ids.size());
         deletePortBufferQueueCounters(p, 0, maxQueueNumber-1, false);
-    }
-
-    if ((flex_counters_orch->getPgCountersState()) || (flex_counters_orch->getPgWatermarkCountersState()))
-    {
-        // Remove the Priority Groups from COUNTERS_DB
-        auto maxPgNumber = static_cast<uint32_t>(p.m_priority_group_ids.size());
-        deletePortBufferPgCounters(p, 0, maxPgNumber-1);
     }
 
     /* Remove the associated port serdes attribute */

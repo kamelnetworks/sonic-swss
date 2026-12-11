@@ -4159,6 +4159,89 @@ namespace portsorch_test
         ASSERT_TRUE(countersQueuePortMap.hget("", sai_serialize_object_id(readdedQ1), dummy));
     }
 
+    // Run this on a fresh VS switch. A full port DEL + re-add leaves the shared
+    // VS switch unable to remove other ports afterwards, so it must not run in
+    // the middle of the PortsOrchTest suite.
+    struct PortsOrchPgCleanupTest : public PortsOrchTest
+    {
+    };
+
+    TEST_F(PortsOrchPgCleanupTest, PortDeletePgCountersCleanupWhenFlexCounterDisabled)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // m_priority_group_ids come from SAI at port init; no BUFFER_PG setup is
+        // needed, and applying one would raise the port ref count and make the
+        // DEL below be refused.
+        string portName = "Ethernet0";
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(portName, port));
+        ASSERT_GT(port.m_priority_group_ids.size(), 0u);
+        sai_object_id_t pgOid = port.m_priority_group_ids[0];
+
+        // Populate the PG name/port/index maps with PG flex counters enabled.
+        Table flexCounterCfg = Table(m_config_db.get(), CFG_FLEX_COUNTER_TABLE_NAME);
+        const std::vector<FieldValueTuple> enable({ {FLEX_COUNTER_STATUS_FIELD, "enable"} });
+        flexCounterCfg.set("PG_WATERMARK", enable);
+        flexCounterCfg.set("PG_DROP", enable);
+        auto flexCounterOrch = gDirectory.get<FlexCounterOrch*>();
+        flexCounterOrch->addExistingData(&flexCounterCfg);
+        static_cast<Orch *>(flexCounterOrch)->doTask();
+
+        Table countersPgNameMap(m_counters_db.get(), "COUNTERS_PG_NAME_MAP");
+        Table countersPgPortMap(m_counters_db.get(), "COUNTERS_PG_PORT_MAP");
+        Table countersPgIndexMap(m_counters_db.get(), "COUNTERS_PG_INDEX_MAP");
+        string dummy;
+        ASSERT_TRUE(countersPgNameMap.hget("", portName + ":0", dummy));
+        ASSERT_TRUE(countersPgPortMap.hget("", sai_serialize_object_id(pgOid), dummy));
+        ASSERT_TRUE(countersPgIndexMap.hget("", sai_serialize_object_id(pgOid), dummy));
+
+        // A warm restart or counter reconfiguration can leave the maps in
+        // COUNTERS_DB while PG flex counters are disabled.  Deleting the port
+        // must still remove them.
+        flexCounterOrch->m_pg_enabled = false;
+        flexCounterOrch->m_pg_watermark_enabled = false;
+
+        entries.push_back({portName, "DEL", { { } }});
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        entries.clear();
+
+        ASSERT_TRUE(consumer->m_toSync.empty()) << "port DEL was not processed";
+        ASSERT_FALSE(gPortsOrch->getPort(portName, port));
+        ASSERT_FALSE(countersPgNameMap.hget("", portName + ":0", dummy));
+        ASSERT_FALSE(countersPgPortMap.hget("", sai_serialize_object_id(pgOid), dummy));
+        ASSERT_FALSE(countersPgIndexMap.hget("", sai_serialize_object_id(pgOid), dummy));
+
+        // The VS switch is shared by the suite; put Ethernet0 back.
+        auto it = ports.find(portName);
+        ASSERT_NE(it, ports.end());
+        entries.push_back({portName, SET_COMMAND, it->second});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        entries.clear();
+
+        Port readded;
+        ASSERT_TRUE(gPortsOrch->getPort(portName, readded));
+        ASSERT_NE(readded.m_port_id, SAI_NULL_OBJECT_ID);
+        ASSERT_GT(readded.m_priority_group_ids.size(), 0u);
+    }
+
     /*
      * Emulates the Broadcom TD3 SAI: removing the port that holds the first lane
      * of a port macro tears down the whole macro, so removing any other port of
