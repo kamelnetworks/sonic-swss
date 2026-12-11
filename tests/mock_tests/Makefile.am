@@ -100,6 +100,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 zmq_route_orch_ut.cpp \
                 retrycache_ut.cpp \
                 saihelper_ut.cpp \
+                crmorch_ut.cpp \
                 mock_saihelper.cpp \
                 mirrororch_ut.cpp \
                 macsecorch_ut.cpp \
