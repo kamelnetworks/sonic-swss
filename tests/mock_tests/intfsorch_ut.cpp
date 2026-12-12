@@ -16,6 +16,7 @@ namespace intfsorch_test
 
     int create_rif_count = 0;
     int remove_rif_count = 0;
+    int rif_mac_set_count = 0;
     bool saw_loopback_action = false;
     bool fail_next_rif_set = false;
     int loopback_action_set_count = 0;
@@ -45,6 +46,10 @@ namespace intfsorch_test
             _In_ sai_object_id_t router_interface_id,
             _In_ const sai_attribute_t *attr)
     {
+        if (attr->id == SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS)
+        {
+            ++rif_mac_set_count;
+        }
         if (attr->id == SAI_ROUTER_INTERFACE_ATTR_LOOPBACK_PACKET_ACTION)
         {
             ++loopback_action_set_count;
@@ -404,6 +409,7 @@ namespace intfsorch_test
         expectRif(rif, 9100, overrideMac);
         const auto created = create_rif_count;
         const auto removed = remove_rif_count;
+        const auto macWrites = rif_mac_set_count;
 
         // vlanmgrd publishes the base MAC together with the MTU, including on an MTU revert.
         apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9000"}, {"mac", gMacAddress.to_string()}}});
@@ -413,6 +419,7 @@ namespace intfsorch_test
         EXPECT_EQ(gIntfsOrch->getRouterIntfsId(vlan), rif);
         EXPECT_EQ(create_rif_count, created);
         EXPECT_EQ(remove_rif_count, removed);
+        EXPECT_EQ(rif_mac_set_count, macWrites);
     }
 
     TEST_F(IntfsOrchTest, VlanRouterInterfaceKeepsOverrideUntilExplicitlyCleared)
