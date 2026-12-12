@@ -27,7 +27,8 @@ struct IntfsEntry
     sai_object_id_t     vrf_id;
     bool                proxy_arp;
     bool                sag_enabled = false;
-    MacAddress          mac;
+    MacAddress          mac;          // Effective MAC programmed on the RIF.
+    MacAddress          macOverride;  // INTERFACE MAC, independent of the port or VLAN MAC.
 };
 
 typedef map<string, IntfsEntry> IntfsTable;
@@ -47,7 +48,7 @@ public:
     void decreaseRouterIntfsRefCount(const string&);
 
     bool setRouterIntfsMtu(const Port &port);
-    bool setRouterIntfsMac(const Port &port);
+    bool setRouterIntfsMac(const Port &port, const MacAddress *macOverride = nullptr);
     bool setRouterIntfsNatZoneId(Port &port);
     bool setRouterIntfsAdminStatus(const Port &port);
     bool setRouterIntfsMpls(const Port &port);
@@ -60,7 +61,9 @@ public:
 
     bool setIntfLoopbackAction(const Port &port, string actionStr);
     bool getSaiLoopbackAction(const string &actionStr, sai_packet_action_t &action);
-    bool setIntf(const string& alias, sai_object_id_t vrf_id = gVirtualRouterId, const IpPrefix *ip_prefix = nullptr, const bool adminUp = true, const uint32_t mtu = 0, string loopbackAction = "");
+    bool setIntf(const string& alias, sai_object_id_t vrf_id = gVirtualRouterId, const IpPrefix *ip_prefix = nullptr,
+                 const bool adminUp = true, const uint32_t mtu = 0, string loopbackAction = "",
+                 const MacAddress &macOverride = MacAddress());
     bool removeIntf(const string& alias, sai_object_id_t vrf_id = gVirtualRouterId, const IpPrefix *ip_prefix = nullptr);
 
     void addIp2MeRoute(sai_object_id_t vrf_id, const IpPrefix &ip_prefix);
@@ -104,7 +107,7 @@ private:
 
     std::string getRifFlexCounterTableKey(std::string s);
 
-    bool addRouterIntfs(sai_object_id_t vrf_id, Port &port, string loopbackAction);
+    bool addRouterIntfs(sai_object_id_t vrf_id, Port &port, string loopbackAction, const MacAddress &mac);
     bool removeRouterIntfs(Port &port);
 
     void addDirectedBroadcast(const Port &port, const IpPrefix &ip_prefix);

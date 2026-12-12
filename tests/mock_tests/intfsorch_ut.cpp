@@ -68,6 +68,27 @@ namespace intfsorch_test
         shared_ptr<swss::DBConnector> m_state_db;
         shared_ptr<swss::DBConnector> m_chassis_app_db;
 
+        void apply(Orch *orch, const string &table, KeyOpFieldsValuesTuple entry)
+        {
+            auto *consumer = dynamic_cast<Consumer *>(orch->getExecutor(table));
+            ASSERT_NE(consumer, nullptr);
+            deque<KeyOpFieldsValuesTuple> entries{entry};
+            consumer->addToSync(entries);
+            orch->doTask();
+            EXPECT_TRUE(consumer->m_toSync.empty());
+        }
+
+        void expectRif(sai_object_id_t rif, uint32_t mtu, const MacAddress &mac)
+        {
+            ASSERT_NE(rif, SAI_NULL_OBJECT_ID);
+            sai_attribute_t attrs[2]{};
+            attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_MTU;
+            attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
+            ASSERT_EQ(sai_router_intfs_api->get_router_interface_attribute(rif, 2, attrs), SAI_STATUS_SUCCESS);
+            EXPECT_EQ(attrs[0].value.u32, mtu);
+            EXPECT_EQ(MacAddress(attrs[1].value.mac), mac);
+        }
+
         //sai_router_interface_api_t *old_sai_rif_api_ptr;
 
         //sai_create_router_interface_fn old_create_rif;
@@ -372,6 +393,51 @@ namespace intfsorch_test
         ASSERT_EQ(current_create_count + 1, create_rif_count);
         ASSERT_EQ(current_remove_count + 1, remove_rif_count);
     };
+
+    TEST_F(IntfsOrchTest, VlanMtuUpdatePreservesRouterInterfaceMacOverride)
+    {
+        const string vlan = "Vlan100";
+        const MacAddress overrideMac("02:00:00:00:00:01");
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", gMacAddress.to_string()}}});
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {{"mac_addr", overrideMac.to_string()}}});
+        const auto rif = gIntfsOrch->getRouterIntfsId(vlan);
+        expectRif(rif, 9100, overrideMac);
+        const auto created = create_rif_count;
+        const auto removed = remove_rif_count;
+
+        // vlanmgrd publishes the base MAC together with the MTU, including on an MTU revert.
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9000"}, {"mac", gMacAddress.to_string()}}});
+        expectRif(rif, 9000, overrideMac);
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", gMacAddress.to_string()}}});
+        expectRif(rif, 9100, overrideMac);
+        EXPECT_EQ(gIntfsOrch->getRouterIntfsId(vlan), rif);
+        EXPECT_EQ(create_rif_count, created);
+        EXPECT_EQ(remove_rif_count, removed);
+    }
+
+    TEST_F(IntfsOrchTest, VlanRouterInterfaceKeepsOverrideUntilExplicitlyCleared)
+    {
+        const string vlan = "Vlan100";
+        const MacAddress overrideMac("02:00:00:00:00:01");
+        const MacAddress vlanMac("02:00:00:00:00:02");
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", gMacAddress.to_string()}}});
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {{"mac_addr", overrideMac.to_string()}}});
+        const auto rif = gIntfsOrch->getRouterIntfsId(vlan);
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {}});
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mac", vlanMac.to_string()}}});
+        expectRif(rif, 9100, overrideMac);
+
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {{"mac_addr", MacAddress().to_string()}}});
+        expectRif(rif, 9100, vlanMac);
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mac", gMacAddress.to_string()}}});
+        expectRif(rif, 9100, gMacAddress);
+
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, DEL_COMMAND, {}});
+        const auto created = create_rif_count;
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {{"mac_addr", overrideMac.to_string()}}});
+        EXPECT_EQ(create_rif_count, created + 1);
+        expectRif(gIntfsOrch->getRouterIntfsId(vlan), 9100, overrideMac);
+    }
 
     TEST_F(IntfsOrchTest, IntfsOrchVrfUpdate)
     {

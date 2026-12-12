@@ -251,29 +251,39 @@ bool IntfsOrch::setRouterIntfsMtu(const Port &port)
     return true;
 }
 
-bool IntfsOrch::setRouterIntfsMac(const Port &port)
+bool IntfsOrch::setRouterIntfsMac(const Port &port, const MacAddress *macOverride)
 {
     SWSS_LOG_ENTER();
 
-    sai_attribute_t attr;
-
-    attr.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
-    memcpy(attr.value.mac, port.m_mac.getMac(), sizeof(sai_mac_t));
-
-    sai_status_t status = sai_router_intfs_api->
-            set_router_interface_attribute(port.m_rif_id, &attr);
-    if (status != SAI_STATUS_SUCCESS)
+    auto it = m_syncdIntfses.find(port.m_alias);
+    if (it == m_syncdIntfses.end())
     {
-        SWSS_LOG_ERROR("Failed to set router interface %s MAC to %s, rv:%d",
-                port.m_alias.c_str(), port.m_mac.to_string().c_str(), status);
-        task_process_status handle_status = handleSaiSetStatus(SAI_API_ROUTER_INTERFACE, status);
-        if (handle_status != task_success)
-        {
-            return parseHandleSaiStatusFailure(handle_status);
-        }
+        return false;
     }
-    SWSS_LOG_NOTICE("Set router interface %s MAC to %s",
-            port.m_alias.c_str(), port.m_mac.to_string().c_str());
+
+    auto &intf = it->second;
+    const MacAddress &configuredMac = macOverride ? *macOverride : intf.macOverride;
+    const MacAddress &mac = configuredMac ? configuredMac : (port.m_mac ? port.m_mac : gMacAddress);
+    if (intf.mac != mac)
+    {
+        sai_attribute_t attr;
+        attr.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
+        memcpy(attr.value.mac, mac.getMac(), sizeof(sai_mac_t));
+        sai_status_t status = sai_router_intfs_api->set_router_interface_attribute(port.m_rif_id, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to set router interface %s MAC to %s, rv:%d",
+                    port.m_alias.c_str(), mac.to_string().c_str(), status);
+            task_process_status handle_status = handleSaiSetStatus(SAI_API_ROUTER_INTERFACE, status);
+            if (handle_status != task_success)
+            {
+                return parseHandleSaiStatusFailure(handle_status);
+            }
+        }
+        SWSS_LOG_NOTICE("Set router interface %s MAC to %s", port.m_alias.c_str(), mac.to_string().c_str());
+        intf.mac = mac;
+    }
+    intf.macOverride = configuredMac;
     return true;
 }
 
@@ -485,7 +495,8 @@ set<IpPrefix> IntfsOrch:: getSubnetRoutes()
 }
 
 bool IntfsOrch::setIntf(const string& alias, sai_object_id_t vrf_id, const IpPrefix *ip_prefix,
-                        const bool adminUp, const uint32_t mtu, string loopbackAction)
+                        const bool adminUp, const uint32_t mtu, string loopbackAction,
+                        const MacAddress &macOverride)
 
 {
     SWSS_LOG_ENTER();
@@ -501,7 +512,8 @@ bool IntfsOrch::setIntf(const string& alias, sai_object_id_t vrf_id, const IpPre
     auto it_intfs = m_syncdIntfses.find(alias);
     if (it_intfs == m_syncdIntfses.end())
     {
-        if (!ip_prefix && addRouterIntfs(vrf_id, port, loopbackAction))
+        const MacAddress &mac = macOverride ? macOverride : (port.m_mac ? port.m_mac : gMacAddress);
+        if (!ip_prefix && addRouterIntfs(vrf_id, port, loopbackAction, mac))
         {
             gPortsOrch->increasePortRefCount(alias);
             IntfsEntry intfs_entry;
@@ -509,16 +521,8 @@ bool IntfsOrch::setIntf(const string& alias, sai_object_id_t vrf_id, const IpPre
             intfs_entry.proxy_arp = false;
             intfs_entry.vrf_id = vrf_id;
             intfs_entry.sag_enabled = false;
-            // use the configured MAC address for setting router interface's attribute via SAI api
-            // or use the system's MAC address instead
-            if (port.m_mac)
-            {
-                intfs_entry.mac = port.m_mac;
-            }
-            else
-            {
-                intfs_entry.mac = gMacAddress;
-            }
+            intfs_entry.mac = mac;
+            intfs_entry.macOverride = macOverride;
             m_syncdIntfses[alias] = intfs_entry;
             m_vrfOrch->increaseVrfRefCount(vrf_id);
         }
@@ -744,6 +748,7 @@ void IntfsOrch::doTask(Consumer &consumer)
         const vector<FieldValueTuple>& data = kfvFieldsValues(t);
         string vrf_name = "", vnet_name = "", nat_zone = "";
         MacAddress mac;
+        bool macConfigured = false;
 
         uint32_t mtu = 0;
         bool adminUp = false;
@@ -787,6 +792,7 @@ void IntfsOrch::doTask(Consumer &consumer)
                 try
                 {
                     mac = MacAddress(value);
+                    macConfigured = true;
                 }
                 catch (const std::invalid_argument &e)
                 {
@@ -1000,7 +1006,7 @@ void IntfsOrch::doTask(Consumer &consumer)
                     adminUp = port.m_admin_state_up;
                 }
 
-                if (!vnet_orch->setIntf(alias, vnet_name, ip_prefix_in_key ? &ip_prefix : nullptr, adminUp, mtu))
+                if (!vnet_orch->setIntf(alias, vnet_name, ip_prefix_in_key ? &ip_prefix : nullptr, adminUp, mtu, mac))
                 {
                     it++;
                     continue;
@@ -1018,7 +1024,7 @@ void IntfsOrch::doTask(Consumer &consumer)
                     adminUp = port.m_admin_state_up;
                 }
 
-                if (!setIntf(alias, vrf_id, ip_prefix_in_key ? &ip_prefix : nullptr, adminUp, mtu, loopbackAction))
+                if (!setIntf(alias, vrf_id, ip_prefix_in_key ? &ip_prefix : nullptr, adminUp, mtu, loopbackAction, mac))
                 {
                     it++;
                     continue;
@@ -1082,50 +1088,15 @@ void IntfsOrch::doTask(Consumer &consumer)
                 }
             }
 
-            if (!mac)
+            // An absent field leaves the override alone. An explicit zero MAC
+            // clears it and lets the RIF inherit the port or VLAN MAC again.
+            if (!ip_prefix_in_key && macConfigured)
             {
-                // Prefer the port's own MAC (e.g. a VLAN SVI's gateway MAC populated
-                // from VLAN_TABLE) and only fall back to the switch MAC when the port
-                // has none.
-                mac = port.m_mac ? port.m_mac : gMacAddress;
-            }
-
-            // update mac if it is changed
-            if (m_syncdIntfses.find(alias) != m_syncdIntfses.end())
-            {
-                if ((!ip_prefix_in_key) && (m_syncdIntfses[alias].mac != mac))
+                // setIntf() may have just created the RIF.
+                if (!gPortsOrch->getPort(alias, port) || !setRouterIntfsMac(port, &mac))
                 {
-                    // port.m_rif_id is set in setIntf(), need to get port again
-                    if (gPortsOrch->getPort(alias, port))
-                    {
-                        sai_attribute_t attr;
-                        attr.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
-
-                        memcpy(attr.value.mac, mac.getMac(), sizeof(sai_mac_t));
-                        sai_status_t status = sai_router_intfs_api->set_router_interface_attribute(port.m_rif_id, &attr);
-
-                        if (status != SAI_STATUS_SUCCESS)
-                        {
-                            SWSS_LOG_ERROR("Failed to set router interface mac %s for port %s, rv:%d",
-                                                        mac.to_string().c_str(), port.m_alias.c_str(), status);
-                            if (handleSaiSetStatus(SAI_API_ROUTER_INTERFACE, status) == task_need_retry)
-                            {
-                                it++;
-                                continue;
-                            }
-                        }
-                        else
-                        {
-                            SWSS_LOG_NOTICE("Set router interface mac %s for port %s success",
-                                                        mac.to_string().c_str(), alias.c_str());
-                            m_syncdIntfses[alias].mac = mac;
-                        }
-                    }
-                    else
-                    {
-                        SWSS_LOG_ERROR("Failed to set router interface mac %s for port %s, get port fail",
-                                                        mac.to_string().c_str(), alias.c_str());
-                    }
+                    it++;
+                    continue;
                 }
             }
 
@@ -1374,7 +1345,7 @@ bool IntfsOrch::getSaiLoopbackAction(const string &actionStr, sai_packet_action_
     }
 }
 
-bool IntfsOrch::addRouterIntfs(sai_object_id_t vrf_id, Port &port, string loopbackActionStr)
+bool IntfsOrch::addRouterIntfs(sai_object_id_t vrf_id, Port &port, string loopbackActionStr, const MacAddress &mac)
 {
     SWSS_LOG_ENTER();
 
@@ -1406,15 +1377,7 @@ bool IntfsOrch::addRouterIntfs(sai_object_id_t vrf_id, Port &port, string loopba
     }
 
     attr.id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
-    if (port.m_mac)
-    {
-        memcpy(attr.value.mac, port.m_mac.getMac(), sizeof(sai_mac_t));
-    }
-    else
-    {
-        memcpy(attr.value.mac, gMacAddress.getMac(), sizeof(sai_mac_t));
-
-    }
+    memcpy(attr.value.mac, mac.getMac(), sizeof(sai_mac_t));
     attrs.push_back(attr);
 
     attr.id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
