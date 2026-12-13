@@ -540,6 +540,19 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             }
 
             bool vlan_state_ok = isVlanStateOk(key);
+            bool adopt_host_vlan = vlan_state_ok && m_vlans.find(key) == m_vlans.end();
+            if (adopt_host_vlan)
+            {
+                // A retained APP_DB row records the base MAC from before replay.
+                string appliedMac;
+                if (m_appVlanTable.hget(key, "mac", appliedMac))
+                {
+                    m_hostVlanMacs.emplace(key, appliedMac);
+                }
+            }
+            auto appliedMac = m_hostVlanMacs.find(key);
+            bool baseMacChanged = appliedMac != m_hostVlanMacs.end() && appliedMac->second != mac;
+            bool replayBaseChange = warm_replay && vlan_state_ok && baseMacChanged;
             /* A warm replay keeps the host VLAN as it is until the update is applied. */
             bool skip_host_changes = warm_replay && vlan_state_ok;
 
@@ -550,17 +563,12 @@ void VlanMgr::doVlanTask(Consumer &consumer)
              *
              * Otherwise, it is new VLAN create or VLAN attribute update like admin_status/mtu change,
              * proceed with regular processing. A legacy over-limit mtu is processed even when
-             * the state is ok, so the clamped value is published and the replay can complete.
+             * the state is ok. Replay a changed base MAC too, so the RIF can
+             * inherit the latest base if the interface override is removed.
              */
-            if (vlan_state_ok && m_vlans.find(key) == m_vlans.end())
+            if (adopt_host_vlan)
             {
-                // A retained APP_DB row records the base MAC from before replay.
-                string appliedMac;
-                if (m_appVlanTable.hget(key, "mac", appliedMac))
-                {
-                    m_hostVlanMacs.emplace(key, appliedMac);
-                }
-                if (!mtu_clamped)
+                if (!mtu_clamped && !replayBaseChange)
                 {
                     SWSS_LOG_DEBUG("%s already created", kfvKey(t).c_str());
                     m_vlans.insert(key);
@@ -568,7 +576,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                     it = consumer.m_toSync.erase(it);
                     continue;
                 }
-                SWSS_LOG_DEBUG("%s already created, applying the clamped mtu", kfvKey(t).c_str());
+                SWSS_LOG_DEBUG("%s already created, reconciling VLAN attributes", key.c_str());
                 skip_host_changes = true;
             }
 
@@ -600,25 +608,19 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 continue;
             }
 
-            if (!skip_host_changes)
+            if (!skip_host_changes && has_admin_status)
             {
-                if (has_admin_status)
-                {
-                    setHostVlanAdminState(vlan_id, admin_status);
-                }
-                if (has_mac)
-                {
-                    auto appliedMac = m_hostVlanMacs.find(key);
-                    if (appliedMac == m_hostVlanMacs.end() || appliedMac->second != mac)
-                    {
-                        // intfmgrd owns the SVI address while an interface override is configured.
-                        string overrideMac;
-                        bool hasOverride = m_cfgVlanIntfTable.hget(key, "mac_addr", overrideMac) &&
-                                           !overrideMac.empty() && overrideMac != MacAddress().to_string();
-                        setHostVlanMac(vlan_id, mac, !hasOverride);
-                        m_hostVlanMacs[key] = mac;
-                    }
-                }
+                setHostVlanAdminState(vlan_id, admin_status);
+            }
+            if (replayBaseChange ||
+                (!skip_host_changes && has_mac && (appliedMac == m_hostVlanMacs.end() || baseMacChanged)))
+            {
+                // intfmgrd owns the SVI address while an interface override is configured.
+                string overrideMac;
+                bool hasOverride = m_cfgVlanIntfTable.hget(key, "mac_addr", overrideMac) &&
+                                   !overrideMac.empty() && overrideMac != MacAddress().to_string();
+                setHostVlanMac(vlan_id, mac, !hasOverride);
+                m_hostVlanMacs[key] = mac;
             }
 
             if (has_admin_status)

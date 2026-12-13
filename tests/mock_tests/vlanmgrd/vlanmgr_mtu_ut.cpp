@@ -464,6 +464,30 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(countCommands("Bridge down"), 0);
     }
 
+    TEST_F(VlanMgrMtuTest, WarmReplayPublishesChangedBaseUnderSviOverride)
+    {
+        const string latestBase = "02:00:00:00:00:12";
+        const vector<FieldValueTuple> saved{{"vlanid", "100"}, {"mac", latestBase}, {"mtu", "9100"}};
+        Table stateVlanTable(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        stateVlanTable.set(VLAN, {{"state", "ok"}});
+        m_cfgVlanTable->set(VLAN, saved);
+        m_appVlanTable->set(VLAN, {{"mac", "02:00:00:00:00:10"}, {"mtu", "9100"}});
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", "02:00:00:00:00:11"}});
+
+        WarmStart::initialize("vlanmgrd", "swss");
+        WarmStart::getInstance().m_enabled = true;
+        createVlanMgr();
+        ASSERT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+        setVlan(saved);
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+        string appliedMac;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, latestBase);
+        EXPECT_EQ(countCommands("Bridge address"), 1);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+    }
+
     /* Removing mtu from the desired row supersedes a pending retry of the old
      * value, even though the Consumer merged the old SET into the new one */
     TEST_F(VlanMgrMtuTest, MtuRemovalSupersedesPendingRetry)

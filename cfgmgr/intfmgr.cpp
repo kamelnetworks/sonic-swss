@@ -34,6 +34,7 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         Orch(cfgDb, tableNames),
         m_cfgIntfTable(cfgDb, CFG_INTF_TABLE_NAME),
         m_cfgVlanIntfTable(cfgDb, CFG_VLAN_INTF_TABLE_NAME),
+        m_cfgVlanTable(cfgDb, CFG_VLAN_TABLE_NAME),
         m_cfgLagIntfTable(cfgDb, CFG_LAG_INTF_TABLE_NAME),
         m_cfgLoopbackIntfTable(cfgDb, CFG_LOOPBACK_INTERFACE_TABLE_NAME),
         m_cfgSagTable(cfgDb, CFG_SAG_TABLE_NAME),
@@ -179,7 +180,7 @@ void IntfMgr::setSagFdbEntry(const string &op, const string &alias, const string
     }
 }
 
-void IntfMgr::setIntfMac(const string &alias, const string &mac_str)
+bool IntfMgr::setIntfMac(const string &alias, const string &mac_str)
 {
     stringstream cmd;
     string res;
@@ -191,6 +192,32 @@ void IntfMgr::setIntfMac(const string &alias, const string &mac_str)
     {
         SWSS_LOG_ERROR("Command '%s' failed with rc %d", cmd.str().c_str(), ret);
     }
+    return ret == 0;
+}
+
+bool IntfMgr::restoreVlanBaseMac(const string &alias)
+{
+    string configuredMac;
+    MacAddress baseMac = gMacAddress;
+    if (m_cfgVlanTable.hget(alias, "mac", configuredMac) && !configuredMac.empty())
+    {
+        MacAddress mac(configuredMac);
+        if (mac)
+        {
+            baseMac = mac;
+        }
+    }
+
+    // The host may still carry an old override on warm replay. Check the
+    // live netdev so replay and unrelated SVI updates can skip a matching MAC.
+    const string mac = baseMac.to_string();
+    string link;
+    if (swss::exec(IP_CMD " -o link show dev " + shellquote(alias), link) == 0 &&
+        link.find(" link/ether " + mac + " ") != string::npos)
+    {
+        return true;
+    }
+    return setIntfMac(alias, mac);
 }
 
 void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
@@ -868,6 +895,13 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
         }
     }
     bool is_lo = !alias.compare(0, strlen(LOOPBACK_PREFIX), LOOPBACK_PREFIX);
+    const bool is_vlan = alias.compare(0, strlen(VLAN_PREFIX), VLAN_PREFIX) == 0;
+    const string noOverride = MacAddress().to_string();
+    if (is_vlan)
+    {
+        // An explicitly cleared override follows the same path as an absent field.
+        data.erase(std::remove(data.begin(), data.end(), FieldValueTuple("mac_addr", noOverride)), data.end());
+    }
     string mac = "";
     string vrf_name = "";
     string mtu = "";
@@ -1122,10 +1156,10 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
             if (!sag.empty())
             {
                 // only VLAN interface can set static anycast gateway
-                if (!alias.compare(0, strlen(VLAN_PREFIX), VLAN_PREFIX))
+                if (is_vlan)
                 {
                     string gwmac = "";
-                    if (m_cfgSagTable.hget("GLOBAL", "gateway_mac", gwmac))
+                    if (sag == "false" || m_cfgSagTable.hget("GLOBAL", "gateway_mac", gwmac))
                     {
                         // before change interface MAC, set interface down and up to regenerate IPv6 LL by MAC
                         if (sag == "true")
@@ -1149,10 +1183,14 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                             setSagFdbEntry("del", alias, gSagMacAddress.to_string());
 
                             setIntfState(alias, false);
-                            setIntfMac(alias, gMacAddress.to_string());
+                            const bool restored = restoreVlanBaseMac(alias);
                             setIntfState(alias, true);
+                            if (!restored)
+                            {
+                                return false;
+                            }
 
-                            FieldValueTuple fvTuple("mac_addr", MacAddress().to_string());
+                            FieldValueTuple fvTuple("mac_addr", noOverride);
                             data.push_back(fvTuple);
                         } else {
                             SWSS_LOG_ERROR("invalid SAG config \"%s\", it should be \"true\" or \"false\"", sag.c_str());
@@ -1162,7 +1200,12 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
             }
             else
             {
-                FieldValueTuple fvTuple("mac_addr", MacAddress().to_string());
+                if (is_vlan && !restoreVlanBaseMac(alias))
+                {
+                    return false;
+                }
+                // Zero keeps the RIF inheriting the base rather than pinning a MAC override.
+                FieldValueTuple fvTuple("mac_addr", noOverride);
                 data.push_back(fvTuple);
             }
         }
@@ -1399,7 +1442,7 @@ void IntfMgr::doTask(Consumer &consumer)
         else
         {
             vector<string> keys = tokenize(kfvKey(t), config_db_key_delimiter);
-            const vector<FieldValueTuple>& data = kfvFieldsValues(t);
+            auto &data = kfvFieldsValues(t);
             string op = kfvOp(t);
 
             if (keys.size() == 1)
@@ -1420,6 +1463,16 @@ void IntfMgr::doTask(Consumer &consumer)
                     doSagTask(keys, data, op);
                     it = consumer.m_toSync.erase(it);
                     continue;
+                }
+
+                if (table_name == CFG_VLAN_INTF_TABLE_NAME && op == SET_COMMAND)
+                {
+                    // A merged retry can still contain a field removed from CONFIG_DB.
+                    vector<FieldValueTuple> desired;
+                    if (m_cfgVlanIntfTable.get(keys[0], desired))
+                    {
+                        data = std::move(desired);
+                    }
                 }
 
                 if (!doIntfGeneralTask(keys, data, op))

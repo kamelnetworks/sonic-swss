@@ -30,7 +30,7 @@ public:
 
 private:
     ProducerStateTable m_appIntfTableProducer, m_appSagTableProducer;
-    Table m_cfgIntfTable, m_cfgVlanIntfTable, m_cfgLagIntfTable, m_cfgLoopbackIntfTable, m_cfgSagTable;
+    Table m_cfgIntfTable, m_cfgVlanIntfTable, m_cfgVlanTable, m_cfgLagIntfTable, m_cfgLoopbackIntfTable, m_cfgSagTable;
     Table m_statePortTable, m_stateLagTable, m_stateVlanTable, m_stateVrfTable, m_stateIntfTable, m_appLagTable;
 
     Table m_neighTable;
@@ -45,7 +45,8 @@ private:
 
     void setIntfIp(const std::string &alias, const std::string &opCmd, const IpPrefix &ipPrefix);
     void setIntfVrf(const std::string &alias, const std::string &vrfName);
-    void setIntfMac(const std::string &alias, const std::string &macAddr);
+    bool setIntfMac(const std::string &alias, const std::string &macAddr);
+    bool restoreVlanBaseMac(const std::string &alias);
     bool setIntfMpls(const std::string &alias, const std::string &mpls);
     void setIntfState(const std::string &alias, bool isUp);
     void setSagFdbEntry(const std::string &op, const std::string &alias, const std::string &mac_str);
