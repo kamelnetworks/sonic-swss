@@ -6242,6 +6242,50 @@ namespace vnetorch_test
         checkDuplicateRouteResources("srv6", true, false, true);
     }
 
+    TEST_F(VNetOrchTest, VnetVlanMtuUpdatePreservesRouterInterfaceMacOverride)
+    {
+        const string vlan = "Vlan100";
+        const string vnet = "Vnet_mac";
+        const MacAddress baseMac("02:00:00:00:00:10");
+        const MacAddress overrideMac("02:00:00:00:00:11");
+        setVxlanTunnel("tunnel_mac", "10.10.10.10");
+        setVnet(vnet, "tunnel_mac", "20001", "");
+        const auto vnetVr = m_vrMock->created_oid;
+        ASSERT_NE(vnetVr, SAI_NULL_OBJECT_ID);
+
+        auto *vlanConsumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+        ASSERT_NE(vlanConsumer, nullptr);
+        vlanConsumer->addToSync({{vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", baseMac.to_string()}}}});
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        Table intfTable(m_app_db.get(), APP_INTF_TABLE_NAME);
+        intfTable.set(vlan, {{"vnet_name", vnet}, {"mac_addr", overrideMac.to_string()}});
+        gIntfsOrch->addExistingData(&intfTable);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        const auto rif = gIntfsOrch->getRouterIntfsId(vlan);
+        ASSERT_NE(rif, SAI_NULL_OBJECT_ID);
+
+        auto expectRif = [&](uint32_t mtu) {
+            sai_attribute_t attrs[3]{};
+            attrs[0].id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+            attrs[1].id = SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS;
+            attrs[2].id = SAI_ROUTER_INTERFACE_ATTR_MTU;
+            ASSERT_EQ(sai_router_intfs_api->get_router_interface_attribute(rif, 3, attrs), SAI_STATUS_SUCCESS);
+            EXPECT_EQ(attrs[0].value.oid, vnetVr);
+            EXPECT_EQ(MacAddress(attrs[1].value.mac), overrideMac);
+            EXPECT_EQ(attrs[2].value.u32, mtu);
+        };
+        expectRif(9100);
+        for (auto mtu : {9000, 9100})
+        {
+            vlanConsumer->addToSync(
+                {{vlan, SET_COMMAND, {{"mtu", to_string(mtu)}, {"mac", baseMac.to_string()}}}});
+            static_cast<Orch *>(gPortsOrch)->doTask();
+            EXPECT_TRUE(vlanConsumer->m_toSync.empty());
+            EXPECT_EQ(gIntfsOrch->getRouterIntfsId(vlan), rif);
+            expectRif(mtu);
+        }
+    }
+
     // A (non-default-scope) VNET VR gets an IPv6 link-local (fe80::/10) trap
     // route installed at VR creation that forwards matched control packets to
     // the CPU -- the mock equivalent of test_vnet_ip2me_link_local. RouteOrch's

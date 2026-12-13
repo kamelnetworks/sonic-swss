@@ -17,6 +17,7 @@ namespace intfsorch_test
     int create_rif_count = 0;
     int remove_rif_count = 0;
     int rif_mac_set_count = 0;
+    sai_status_t next_rif_mac_set_status = SAI_STATUS_SUCCESS;
     bool saw_loopback_action = false;
     bool fail_next_rif_set = false;
     int loopback_action_set_count = 0;
@@ -49,6 +50,12 @@ namespace intfsorch_test
         if (attr->id == SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS)
         {
             ++rif_mac_set_count;
+            if (next_rif_mac_set_status != SAI_STATUS_SUCCESS)
+            {
+                const auto status = next_rif_mac_set_status;
+                next_rif_mac_set_status = SAI_STATUS_SUCCESS;
+                return status;
+            }
         }
         if (attr->id == SAI_ROUTER_INTERFACE_ATTR_LOOPBACK_PACKET_ACTION)
         {
@@ -115,6 +122,7 @@ namespace intfsorch_test
             sai_router_intfs_api->set_router_interface_attribute = _ut_set_router_interface_attribute;
             saw_loopback_action = false;
             fail_next_rif_set = false;
+            next_rif_mac_set_status = SAI_STATUS_SUCCESS;
             loopback_action_set_count = 0;
             last_loopback_action = SAI_PACKET_ACTION_FORWARD;
 
@@ -439,11 +447,109 @@ namespace intfsorch_test
         apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mac", gMacAddress.to_string()}}});
         expectRif(rif, 9100, gMacAddress);
 
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {{"mac_addr", overrideMac.to_string()}}});
+        expectRif(rif, 9100, overrideMac);
         apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, DEL_COMMAND, {}});
         const auto created = create_rif_count;
-        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {{"mac_addr", overrideMac.to_string()}}});
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {}});
         EXPECT_EQ(create_rif_count, created + 1);
+        expectRif(gIntfsOrch->getRouterIntfsId(vlan), 9100, gMacAddress);
+    }
+
+    TEST_F(IntfsOrchTest, FailedRouterInterfaceMacWriteKeepsAppliedStateAndRetries)
+    {
+        const string vlan = "Vlan100";
+        const MacAddress baseMac("02:00:00:00:00:10");
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", baseMac.to_string()}}});
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {}});
+        const auto rif = gIntfsOrch->getRouterIntfsId(vlan);
+        auto *consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        auto *orch = static_cast<Orch *>(gIntfsOrch);
+        MacAddress effectiveMac = baseMac;
+        MacAddress appliedOverride;
+
+        for (auto status : {SAI_STATUS_ITEM_NOT_FOUND, SAI_STATUS_INSUFFICIENT_RESOURCES})
+        {
+            const MacAddress desiredMac(status == SAI_STATUS_ITEM_NOT_FOUND ?
+                                        "02:00:00:00:00:11" : "02:00:00:00:00:12");
+            deque<KeyOpFieldsValuesTuple> pending{{vlan, SET_COMMAND, {{"mac_addr", desiredMac.to_string()}}}};
+            auto writes = rif_mac_set_count;
+            next_rif_mac_set_status = status;
+            consumer->addToSync(pending);
+            orch->doTask();
+            EXPECT_EQ(consumer->m_toSync.size(), 1);
+            EXPECT_EQ(rif_mac_set_count, writes + 1);
+            EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at(vlan).mac, effectiveMac);
+            EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at(vlan).macOverride, appliedOverride);
+            expectRif(rif, 9100, effectiveMac);
+
+            if (status == SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                // A reissued SET with the same value still needs a SAI write.
+                deque<KeyOpFieldsValuesTuple> reapply{{vlan, SET_COMMAND, {{"mac_addr", desiredMac.to_string()}}}};
+                consumer->addToSync(reapply);
+            }
+            orch->doTask();
+            EXPECT_TRUE(consumer->m_toSync.empty());
+            EXPECT_EQ(rif_mac_set_count, writes + 2);
+            EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at(vlan).mac, desiredMac);
+            EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at(vlan).macOverride, desiredMac);
+            expectRif(rif, 9100, desiredMac);
+            effectiveMac = appliedOverride = desiredMac;
+        }
+    }
+
+    TEST_F(IntfsOrchTest, FailedVlanBaseMacWriteRetriesWhenInheritedByRif)
+    {
+        const string vlan = "Vlan100";
+        const MacAddress baseMac("02:00:00:00:00:10");
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", baseMac.to_string()}}});
+        apply(gIntfsOrch, APP_INTF_TABLE_NAME, {vlan, SET_COMMAND, {}});
+        const auto rif = gIntfsOrch->getRouterIntfsId(vlan);
+        const MacAddress nextMac("02:00:00:00:00:11");
+        auto *consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        auto *orch = static_cast<Orch *>(gPortsOrch);
+        const auto writes = rif_mac_set_count;
+        next_rif_mac_set_status = SAI_STATUS_ITEM_NOT_FOUND;
+        consumer->addToSync({{vlan, SET_COMMAND, {{"mac", nextMac.to_string()}}}});
+        orch->doTask();
+        EXPECT_EQ(consumer->m_toSync.size(), 1);
+        EXPECT_EQ(rif_mac_set_count, writes + 1);
+        expectRif(rif, 9100, baseMac);
+
+        orch->doTask();
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(rif_mac_set_count, writes + 2);
+        expectRif(rif, 9100, nextMac);
+    }
+
+    TEST_F(IntfsOrchTest, ReplayVlanInterfaceOverrideBeforeMtuUpdate)
+    {
+        const string vlan = "Vlan100";
+        const MacAddress baseMac("02:00:00:00:00:10");
+        const MacAddress overrideMac("02:00:00:00:00:11");
+        Table vlanTable(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        Table intfTable(m_app_db.get(), APP_INTF_TABLE_NAME);
+        vlanTable.set(vlan, {{"mtu", "9100"}, {"mac", baseMac.to_string()}});
+        intfTable.set(vlan, {{"mac_addr", overrideMac.to_string()}});
+        ASSERT_EQ(gPortsOrch->addExistingData(&vlanTable), 1);
+        ASSERT_TRUE(gIntfsOrch->bake());
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        const auto rif = gIntfsOrch->getRouterIntfsId(vlan);
+        expectRif(rif, 9100, overrideMac);
+
+        const auto writes = rif_mac_set_count;
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9000"}, {"mac", baseMac.to_string()}}});
+        expectRif(rif, 9000, overrideMac);
+        apply(gPortsOrch, APP_VLAN_TABLE_NAME, {vlan, SET_COMMAND, {{"mtu", "9100"}, {"mac", baseMac.to_string()}}});
+        EXPECT_EQ(gIntfsOrch->getRouterIntfsId(vlan), rif);
         expectRif(gIntfsOrch->getRouterIntfsId(vlan), 9100, overrideMac);
+        EXPECT_EQ(rif_mac_set_count, writes);
+        intfTable.del(vlan);
+        vlanTable.del(vlan);
     }
 
     TEST_F(IntfsOrchTest, IntfsOrchVrfUpdate)

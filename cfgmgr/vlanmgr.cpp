@@ -49,17 +49,19 @@ bool parseMtu(const std::string &mtu, uint32_t &mtu_value)
 VlanMgr::VlanMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames,
         const vector<string> &stateTableNames) :
         Orch(cfgDb, stateDb, tableNames, stateTableNames),
-        m_cfgVlanTable(cfgDb, CFG_VLAN_TABLE_NAME),
-        m_cfgVlanMemberTable(cfgDb, CFG_VLAN_MEMBER_TABLE_NAME),
-        m_cfgLagMemberTable(cfgDb, CFG_LAG_MEMBER_TABLE_NAME),
-        m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
-        m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
-        m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
-        m_stateVlanMemberTable(stateDb, STATE_VLAN_MEMBER_TABLE_NAME),
         m_appVlanTableProducer(appDb, APP_VLAN_TABLE_NAME),
         m_appVlanMemberTableProducer(appDb, APP_VLAN_MEMBER_TABLE_NAME),
         m_appFdbTableProducer(appDb, APP_FDB_TABLE_NAME),
         m_appPortTableProducer(appDb, APP_PORT_TABLE_NAME),
+        m_cfgVlanTable(cfgDb, CFG_VLAN_TABLE_NAME),
+        m_cfgVlanMemberTable(cfgDb, CFG_VLAN_MEMBER_TABLE_NAME),
+        m_cfgLagMemberTable(cfgDb, CFG_LAG_MEMBER_TABLE_NAME),
+        m_cfgVlanIntfTable(cfgDb, CFG_VLAN_INTF_TABLE_NAME),
+        m_appVlanTable(appDb, APP_VLAN_TABLE_NAME),
+        m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
+        m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
+        m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
+        m_stateVlanMemberTable(stateDb, STATE_VLAN_MEMBER_TABLE_NAME),
         replayDone(false)
 {
     SWSS_LOG_ENTER();
@@ -244,7 +246,7 @@ bool VlanMgr::setHostVlanMtu(int vlan_id, uint32_t mtu)
     return false;
 }
 
-bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac)
+bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool updateVlanMac)
 {
     SWSS_LOG_ENTER();
 
@@ -259,12 +261,12 @@ bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac)
     string bridge_down(IP_CMD " link set " DOT1Q_BRIDGE_NAME " down");
     EXEC_WITH_ERROR_THROW(bridge_down, res);
 
-    // The command should be generated as:
-    // /sbin/ip link set Vlan{{vlan_id}} address {{mac}} &&
-    // /sbin/ip link set Bridge address {{mac}}
     ostringstream cmds;
-    cmds << IP_CMD " link set " VLAN_PREFIX + std::to_string(vlan_id) + " address " << shellquote(mac) << " && "
-            IP_CMD " link set " DOT1Q_BRIDGE_NAME " address " << shellquote(mac);
+    if (updateVlanMac)
+    {
+        cmds << IP_CMD " link set " VLAN_PREFIX << vlan_id << " address " << shellquote(mac) << " && ";
+    }
+    cmds << IP_CMD " link set " DOT1Q_BRIDGE_NAME " address " << shellquote(mac);
     res.clear();
     EXEC_WITH_ERROR_THROW(cmds.str(), res);
 
@@ -552,6 +554,12 @@ void VlanMgr::doVlanTask(Consumer &consumer)
              */
             if (vlan_state_ok && m_vlans.find(key) == m_vlans.end())
             {
+                // A retained APP_DB row records the base MAC from before replay.
+                string appliedMac;
+                if (m_appVlanTable.hget(key, "mac", appliedMac))
+                {
+                    m_hostVlanMacs.emplace(key, appliedMac);
+                }
                 if (!mtu_clamped)
                 {
                     SWSS_LOG_DEBUG("%s already created", kfvKey(t).c_str());
@@ -600,7 +608,16 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 }
                 if (has_mac)
                 {
-                    setHostVlanMac(vlan_id, mac);
+                    auto appliedMac = m_hostVlanMacs.find(key);
+                    if (appliedMac == m_hostVlanMacs.end() || appliedMac->second != mac)
+                    {
+                        // intfmgrd owns the SVI address while an interface override is configured.
+                        string overrideMac;
+                        bool hasOverride = m_cfgVlanIntfTable.hget(key, "mac_addr", overrideMac) &&
+                                           !overrideMac.empty() && overrideMac != MacAddress().to_string();
+                        setHostVlanMac(vlan_id, mac, !hasOverride);
+                        m_hostVlanMacs[key] = mac;
+                    }
                 }
             }
 
@@ -654,6 +671,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             {
                 removeHostVlan(vlan_id);
                 m_vlans.erase(key);
+                m_hostVlanMacs.erase(key);
                 m_appVlanTableProducer.del(key);
                 m_stateVlanTable.del(key);
             }

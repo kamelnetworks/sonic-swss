@@ -274,11 +274,9 @@ bool IntfsOrch::setRouterIntfsMac(const Port &port, const MacAddress *macOverrid
         {
             SWSS_LOG_ERROR("Failed to set router interface %s MAC to %s, rv:%d",
                     port.m_alias.c_str(), mac.to_string().c_str(), status);
-            task_process_status handle_status = handleSaiSetStatus(SAI_API_ROUTER_INTERFACE, status);
-            if (handle_status != task_success)
-            {
-                return parseHandleSaiStatusFailure(handle_status);
-            }
+            // Both callers retry the update. Only a successful SAI write
+            // can advance the applied MAC and override.
+            return false;
         }
         SWSS_LOG_NOTICE("Set router interface %s MAC to %s", port.m_alias.c_str(), mac.to_string().c_str());
         intf.mac = mac;

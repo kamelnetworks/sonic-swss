@@ -3,6 +3,8 @@ from swsscommon import swsscommon
 import time
 import json
 
+from dvslib.dvs_common import wait_for_result
+
 class TestRouterInterfaceMac(object):
     def add_ip_address(self, dvs, interface, ip):
         tbl = swsscommon.Table(dvs.cdb, "INTERFACE")
@@ -102,6 +104,84 @@ class TestRouterInterfaceMac(object):
 
         # remove MAC from interface
         self.remove_mac(dvs, "Ethernet12")
+
+def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
+    config = dvs.get_config_db()
+    app = dvs.get_app_db()
+    asic = dvs.get_asic_db()
+    vlan = "Vlan332"
+    port = "Ethernet0"
+    member = f"{vlan}|{port}"
+    base_mac = "02:00:00:00:03:32"
+    override_mac = "02:00:00:00:03:33"
+    vlan_table = "ASIC_STATE:SAI_OBJECT_TYPE_VLAN"
+    rif_table = "ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE"
+    old_admin = config.get_entry("PORT", port)["admin_status"]
+
+    def find_asic_key(table, field, value):
+        def find():
+            for key in asic.get_keys(table):
+                if asic.get_entry(table, key).get(field) == value:
+                    return True, key
+            return False, None
+
+        return wait_for_result(find)[1]
+
+    def check_svi(mtu):
+        app.wait_for_field_match("VLAN_TABLE", vlan, {"mtu": str(mtu), "mac": base_mac})
+        asic.wait_for_field_match(rif_table, rif_oid, {"SAI_ROUTER_INTERFACE_ATTR_MTU": str(mtu)})
+        assert asic.get_entry(rif_table, rif_oid)["SAI_ROUTER_INTERFACE_ATTR_SRC_MAC_ADDRESS"].lower() == override_mac
+
+        def read_linux_svi():
+            rc, output = dvs.runcmd(f"ip -j address show dev {vlan}")
+            if rc:
+                return False, output
+            link = json.loads(output)[0]
+            addresses = [addr["local"] for addr in link.get("addr_info", [])
+                         if addr["family"] == "inet6" and addr["scope"] == "link"
+                         and not addr.get("tentative") and not addr.get("dadfailed")]
+            return link["mtu"] == mtu and bool(addresses), (link["address"], addresses)
+
+        _, (mac, addresses) = wait_for_result(read_linux_svi)
+        assert mac == override_mac
+        return addresses[0]
+
+    def check_peer_ping(address):
+        def ping():
+            rc = dvs.servers[0].runcmd(f"ping -6 -I eth0 -c 1 -W 1 {address}")
+            return rc == 0, rc
+
+        wait_for_result(ping)
+
+    rif_oid = None
+    vlan_oid = None
+    try:
+        config.create_entry("VLAN", vlan, {"vlanid": "332", "mac": base_mac, "mtu": "9100"})
+        config.create_entry("VLAN_MEMBER", member, {"tagging_mode": "untagged"})
+        config.update_entry("PORT", port, {"admin_status": "up"})
+        config.create_entry("VLAN_INTERFACE", vlan, {"mac_addr": override_mac, "ipv6_use_link_local_only": "enable"})
+        vlan_oid = find_asic_key(vlan_table, "SAI_VLAN_ATTR_VLAN_ID", "332")
+        rif_oid = find_asic_key(rif_table, "SAI_ROUTER_INTERFACE_ATTR_VLAN_ID", vlan_oid)
+        link_local = check_svi(9100)
+        check_peer_ping(link_local)
+
+        config.update_entry("VLAN", vlan, {"mtu": "9000"})
+        assert check_svi(9000) == link_local
+        check_peer_ping(link_local)
+
+        config.delete_field("VLAN", vlan, "mtu")
+        assert check_svi(9100) == link_local
+        check_peer_ping(link_local)
+    finally:
+        config.delete_entry("VLAN_INTERFACE", vlan)
+        if rif_oid:
+            asic.wait_for_deleted_entry(rif_table, rif_oid)
+        config.delete_entry("VLAN_MEMBER", member)
+        config.delete_entry("VLAN", vlan)
+        config.update_entry("PORT", port, {"admin_status": old_admin})
+        if vlan_oid:
+            asic.wait_for_deleted_entry(vlan_table, vlan_oid)
+
 
 class TestLagRouterInterfaceMac(object):
     def create_port_channel(self, dvs, alias):

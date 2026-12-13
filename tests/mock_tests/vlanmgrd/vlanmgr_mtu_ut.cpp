@@ -406,6 +406,64 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(value, "down");
     }
 
+    TEST_F(VlanMgrMtuTest, MtuOnlyUpdateAndRevertPreserveConfiguredSviMac)
+    {
+        const string baseMac = "02:00:00:00:00:10";
+        const string overrideMac = "02:00:00:00:00:11";
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", overrideMac}});
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+        mockCallArgs.clear();
+
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}, {"mtu", "9000"}});
+        EXPECT_EQ(appMtu(), "9000");
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_EQ(mtuCommands(), vector<string>({SET_MTU_CMD + "9000", SET_MTU_CMD + "9100"}));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        string value;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", value));
+        EXPECT_EQ(value, baseMac);
+
+        const string newBaseMac = "02:00:00:00:00:12";
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", newBaseMac}});
+        EXPECT_EQ(countCommands("Bridge address"), 1);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 1);
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", value));
+        EXPECT_EQ(value, newBaseMac);
+    }
+
+    TEST_F(VlanMgrMtuTest, WarmReplayKeepsHostMacOnNextMtuUpdate)
+    {
+        const string baseMac = "02:00:00:00:00:10";
+        const vector<FieldValueTuple> saved{{"vlanid", "100"}, {"mac", baseMac}, {"mtu", "9100"}};
+        Table stateVlanTable(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        stateVlanTable.set(VLAN, {{"state", "ok"}});
+        m_cfgVlanTable->set(VLAN, saved);
+        m_appVlanTable->set(VLAN, {{"mac", baseMac}, {"mtu", "9100"}});
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", "02:00:00:00:00:11"}});
+
+        WarmStart::initialize("vlanmgrd", "swss");
+        WarmStart::getInstance().m_enabled = true;
+        createVlanMgr();
+        ASSERT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+        setVlan(saved);
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+        EXPECT_TRUE(mockCallArgs.empty());
+
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}, {"mtu", "9000"}});
+        EXPECT_EQ(appMtu(), "9000");
+        setVlan(saved);
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_EQ(mtuCommands(), vector<string>({SET_MTU_CMD + "9000", SET_MTU_CMD + "9100"}));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+    }
+
     /* Removing mtu from the desired row supersedes a pending retry of the old
      * value, even though the Consumer merged the old SET into the new one */
     TEST_F(VlanMgrMtuTest, MtuRemovalSupersedesPendingRetry)
