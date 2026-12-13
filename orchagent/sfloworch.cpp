@@ -1405,6 +1405,14 @@ void SflowOrch::doTask(Consumer &consumer)
                     }
                     sflowInfo->second.admin_state = admin_state;
                 }
+                else if (admin_state)
+                {
+                    // The session stays up. If an admin-down whose unbind
+                    // failed was superseded by this admin-up, that unbind is
+                    // no longer pending, so drop its failure count; the next
+                    // unrelated unbind failure then logs as a first failure.
+                    m_sflowUnbindFailures.erase(port.m_port_id);
+                }
 
                 if (dir !=  sflowInfo->second.m_sample_dir)
                 {

@@ -1880,4 +1880,77 @@ namespace sflow_test
         EXPECT_EQ(pending.begin()->first, "Ethernet0");
     }
 
+    TEST_F(SflowOrchTest, AdminUpSupersedingFailedAdminDownClearsUnbindFailureCount)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard sampleGuard;
+        MockSflowOrch mock_orch;
+        setSflowGlobal(mock_orch, {{"admin_state", "up"}});
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "up"}, {"sample_rate", "2000"}}}
+        });
+        mock_orch.drainSessionConsumer();
+        const auto sample_id = getIngressSamplepacket(port.m_port_id);
+        ASSERT_NE(sample_id, SAI_NULL_OBJECT_ID);
+
+        static decltype(sai_port_api->set_port_attribute) setPortAttribute;
+        setPortAttribute = sai_port_api->set_port_attribute;
+        auto failIngressUnbind = [](sai_object_id_t id, const sai_attribute_t *attr) -> sai_status_t
+        {
+            if (attr->id == SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE &&
+                attr->value.oid == SAI_NULL_OBJECT_ID)
+            {
+                return SAI_STATUS_FAILURE;
+            }
+            return setPortAttribute(id, attr);
+        };
+        const auto &pending = mock_orch.sessionConsumer().m_toSync;
+
+        // An admin-down whose unbind fails stays pending and counts one failure.
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "down"}}}
+        });
+        {
+            ScopedSaiApiOverride<sai_port_api_t> portApi(sai_port_api);
+            portApi.api().set_port_attribute = failIngressUnbind;
+            mock_orch.drainSessionConsumer();
+        }
+        EXPECT_EQ(pending.size(), 1u);
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), sample_id);
+        auto failures = Portal::SflowOrchInternal::getSflowUnbindFailures(mock_orch.get());
+        ASSERT_NE(failures.find(port.m_port_id), failures.end());
+        EXPECT_EQ(failures.at(port.m_port_id), 1u);
+
+        // An admin-up supersedes it before any unbind succeeds: the session
+        // stays bound and the stale failure count is dropped.
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "up"}}}
+        });
+        mock_orch.drainSessionConsumer();
+        EXPECT_TRUE(pending.empty());
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), sample_id);
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowUnbindFailures(mock_orch.get()).empty());
+
+        // A later, unrelated unbind failure starts again at the first-failure count.
+        mock_orch.sessionConsumer().addToSync({
+            {"Ethernet0", SET_COMMAND, {{"admin_state", "down"}}}
+        });
+        {
+            ScopedSaiApiOverride<sai_port_api_t> portApi(sai_port_api);
+            portApi.api().set_port_attribute = failIngressUnbind;
+            mock_orch.drainSessionConsumer();
+        }
+        failures = Portal::SflowOrchInternal::getSflowUnbindFailures(mock_orch.get());
+        ASSERT_NE(failures.find(port.m_port_id), failures.end());
+        EXPECT_EQ(failures.at(port.m_port_id), 1u);
+
+        // Once the unbind succeeds the admin-down completes and the count is cleared.
+        mock_orch.drainSessionConsumer();
+        EXPECT_TRUE(pending.empty());
+        EXPECT_EQ(getIngressSamplepacket(port.m_port_id), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(Portal::SflowOrchInternal::getSflowUnbindFailures(mock_orch.get()).empty());
+    }
+
 }
