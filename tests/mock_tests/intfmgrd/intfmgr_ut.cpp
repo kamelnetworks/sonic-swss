@@ -455,7 +455,13 @@ namespace intfmgr_ut
         const std::string overrideMac = "02:00:00:00:00:10";
         const std::string latestBase = "02:00:00:00:00:12";
         const auto zero = swss::MacAddress().to_string();
-        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        class IntfMgrWithExecutor : public swss::IntfMgr
+        {
+        public:
+            using IntfMgr::IntfMgr;
+            using Orch::getExecutor;
+        };
+        IntfMgrWithExecutor mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
         swss::Table app(m_app_db.get(), APP_INTF_TABLE_NAME);
         auto *consumer = dynamic_cast<Consumer *>(mgr.getExecutor(CFG_VLAN_INTF_TABLE_NAME));
         ASSERT_NE(consumer, nullptr);
