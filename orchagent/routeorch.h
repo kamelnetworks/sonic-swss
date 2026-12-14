@@ -299,6 +299,8 @@ private:
     std::set<NextHopKey> v6_active_default_route_nhops;
     shared_ptr<DBConnector> m_stateDb;
     unique_ptr<swss::Table> m_stateDefaultRouteTb;
+    unique_ptr<swss::Table> m_stateRouteFallbackTb;
+    std::set<std::string> m_routeFallbackKeys;
 
     RouteTables m_syncdRoutes;
     LabelRouteTables m_syncdLabelRoutes;
@@ -339,6 +341,7 @@ private:
     const NhgBase &getNhg(const std::string& nhg_index);
 
     void publishRouteState(const RouteBulkContext& ctx, const ReturnCode& status = ReturnCode(SAI_STATUS_SUCCESS));
+    void clearRouteFallbackState(const std::string& key);
 
     bool isVipRoute(const IpPrefix &ipPrefix, const NextHopGroupKey &nextHops);
     void createVipRouteSubnetDecapTerm(const IpPrefix &ipPrefix);

@@ -119,6 +119,10 @@ RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames,
 
     m_stateDb = shared_ptr<DBConnector>(new DBConnector("STATE_DB", 0));
     m_stateDefaultRouteTb = unique_ptr<swss::Table>(new Table(m_stateDb.get(), STATE_ROUTE_TABLE_NAME));
+    m_stateRouteFallbackTb = make_unique<Table>(m_stateDb.get(), "ROUTE_FALLBACK_TABLE");
+    vector<string> fallbackKeys;
+    m_stateRouteFallbackTb->getKeys(fallbackKeys);
+    m_routeFallbackKeys.insert(fallbackKeys.begin(), fallbackKeys.end());
 
     IpPrefix default_ip_prefix("0.0.0.0/0");
     updateDefRouteState("0.0.0.0/0");
@@ -1575,7 +1579,7 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
     nhg_attr.value.s32 = m_switchOrch->checkOrderedEcmpEnable() ? SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_ORDERED_ECMP : SAI_NEXT_HOP_GROUP_TYPE_ECMP;
     nhg_attrs.push_back(nhg_attr);
 
-    sai_object_id_t next_hop_group_id;
+    sai_object_id_t next_hop_group_id = SAI_NULL_OBJECT_ID;
     sai_status_t status = sai_next_hop_group_api->create_next_hop_group(&next_hop_group_id,
                                                                         gSwitchId,
                                                                         (uint32_t)nhg_attrs.size(),
@@ -1585,11 +1589,17 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
     {
         SWSS_LOG_ERROR("Failed to create next hop group %s, rv:%d",
                        nexthops.to_string().c_str(), status);
-        task_process_status handle_status = handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
-        if (handle_status != task_success)
+        if (!isSaiStatusPermanentFailure(status))
         {
-            return parseHandleSaiStatusFailure(handle_status);
+            handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
         }
+        return false;
+    }
+
+    if (next_hop_group_id == SAI_NULL_OBJECT_ID)
+    {
+        SWSS_LOG_ERROR("SAI returned a null next hop group for %s", nexthops.to_string().c_str());
+        return false;
     }
 
     m_nextHopGroupCount++;
@@ -2838,6 +2848,7 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
     if (it_route_table == m_syncdRoutes.end())
     {
         SWSS_LOG_INFO("Failed to find route table, vrf_id 0x%" PRIx64 "\n", vrf_id);
+        clearRouteFallbackState(ctx.key);
         return true;
     }
 
@@ -2866,6 +2877,7 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
         SWSS_LOG_INFO("Failed to find route entry, vrf_id 0x%" PRIx64 ", prefix %s\n", vrf_id,
                       ipPrefix.to_string().c_str());
  
+        clearRouteFallbackState(ctx.key);
         return true;
     }
 
@@ -3280,6 +3292,22 @@ void RouteOrch::publishRouteState(const RouteBulkContext& ctx, const ReturnCode&
 {
     SWSS_LOG_ENTER();
 
+    if (status.ok() && !ctx.key.empty())
+    {
+        if (ctx.is_set && ctx.tmp_next_hop.getSize() == 1 && ctx.nhg.getSize() > 1)
+        {
+            m_stateRouteFallbackTb->set(ctx.key, {
+                {"desired_nexthops", to_string(ctx.nhg.getSize())},
+                {"programmed_nexthops", to_string(ctx.tmp_next_hop.getSize())},
+            });
+            m_routeFallbackKeys.insert(ctx.key);
+        }
+        else
+        {
+            clearRouteFallbackState(ctx.key);
+        }
+    }
+
     if (!gEnableFibSuppress)
     {
         return;
@@ -3298,6 +3326,15 @@ void RouteOrch::publishRouteState(const RouteBulkContext& ctx, const ReturnCode&
     const bool replace = false;
 
     m_routeStatePublisher.publishAsync(APP_ROUTE_TABLE_NAME, ctx.key, fvs, status, replace);
+}
+
+void RouteOrch::clearRouteFallbackState(const std::string& key)
+{
+    if (m_routeFallbackKeys.count(key))
+    {
+        m_stateRouteFallbackTb->del(key);
+        m_routeFallbackKeys.erase(key);
+    }
 }
 
 inline bool RouteOrch::isVipRoute(const IpPrefix &ipPrefix, const NextHopGroupKey &nextHops)
