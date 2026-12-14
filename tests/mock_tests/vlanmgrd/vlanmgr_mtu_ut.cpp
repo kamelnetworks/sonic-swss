@@ -436,6 +436,37 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(value, newBaseMac);
     }
 
+    TEST_F(VlanMgrMtuTest, RemovingBaseUnderOverrideAllowsReaddingSameMac)
+    {
+        const string baseMac = "02:00:00:00:00:10";
+        const string systemMac = gMacAddress.to_string();
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", "02:00:00:00:00:11"},
+                                   {"ipv6_use_link_local_only", "enable"}});
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}});
+        string appliedMac;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, systemMac);
+        EXPECT_EQ(countCommands("Bridge address \"" + systemMac + "\""), 1);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mtu", "9000"}});
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+
+        cfgVlanIntfTable.hdel(VLAN, "mac_addr");
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, baseMac);
+        EXPECT_EQ(countCommands("Bridge address \"" + baseMac + "\""), 1);
+        EXPECT_EQ(countCommands("Vlan100 address \"" + baseMac + "\""), 1);
+    }
+
     TEST_F(VlanMgrMtuTest, WarmReplayKeepsHostMacOnNextMtuUpdate)
     {
         const string baseMac = "02:00:00:00:00:10";

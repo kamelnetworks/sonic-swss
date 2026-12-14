@@ -115,6 +115,7 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
     base_mac = "02:00:00:00:03:32"
     override_mac = "02:00:00:00:03:33"
     latest_base = "02:00:00:00:03:34"
+    system_mac = config.get_entry("DEVICE_METADATA", "localhost")["mac"].lower()
     vlan_table = "ASIC_STATE:SAI_OBJECT_TYPE_VLAN"
     rif_table = "ASIC_STATE:SAI_OBJECT_TYPE_ROUTER_INTERFACE"
     old_admin = config.get_entry("PORT", port)["admin_status"]
@@ -153,12 +154,19 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
         _, (_, addresses) = wait_for_result(read_linux_svi)
         return addresses[0]
 
-    def check_peer_ping(address):
+    def check_peer_ping(address, expected_mac=None):
+        peer = dvs.servers[0]
+        if expected_mac:
+            assert peer.runcmd(f"ip -6 neigh flush to {address} dev eth0") == 0
+
         def ping():
-            rc = dvs.servers[0].runcmd(f"ping -6 -I eth0 -c 1 -W 1 {address}")
+            rc = peer.runcmd(f"ping -6 -I eth0 -c 1 -W 1 {address}")
             return rc == 0, rc
 
         wait_for_result(ping)
+        if expected_mac:
+            neighbors = json.loads(peer.runcmd_output(f"ip -j -6 neigh show to {address} dev eth0"))
+            assert any(entry.get("lladdr") == expected_mac for entry in neighbors)
 
     rif_oid = None
     vlan_oid = None
@@ -184,13 +192,26 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
         check_svi(9100, latest_base, override_mac)
         config.delete_field("VLAN_INTERFACE", vlan, "mac_addr")
         app.wait_for_field_match("INTF_TABLE", vlan, {"mac_addr": "00:00:00:00:00:00"})
-        check_svi(9100, latest_base, latest_base)
+        check_peer_ping(check_svi(9100, latest_base, latest_base), latest_base)
 
         # A subsequent MTU change still uses the inherited base on the same RIF.
         config.update_entry("VLAN", vlan, {"mtu": "9000"})
         check_svi(9000, latest_base, latest_base)
         config.delete_field("VLAN", vlan, "mtu")
         check_svi(9100, latest_base, latest_base)
+
+        # Delete the base under an active override, then re-add that same base
+        # after the retained SVI has started inheriting the system MAC.
+        config.update_entry("VLAN_INTERFACE", vlan, {"mac_addr": override_mac})
+        check_svi(9100, latest_base, override_mac)
+        config.delete_field("VLAN", vlan, "mac")
+        check_svi(9100, system_mac, override_mac)
+        config.delete_field("VLAN_INTERFACE", vlan, "mac_addr")
+        app.wait_for_field_match("INTF_TABLE", vlan, {"mac_addr": "00:00:00:00:00:00"})
+        check_peer_ping(check_svi(9100, system_mac, system_mac), system_mac)
+
+        config.update_entry("VLAN", vlan, {"mac": latest_base})
+        check_peer_ping(check_svi(9100, latest_base, latest_base), latest_base)
     finally:
         config.delete_entry("VLAN_INTERFACE", vlan)
         if rif_oid:

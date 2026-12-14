@@ -552,6 +552,9 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             }
             auto appliedMac = m_hostVlanMacs.find(key);
             bool baseMacChanged = appliedMac != m_hostVlanMacs.end() && appliedMac->second != mac;
+            // Removing VLAN.mac is a change to the system MAC. A new VLAN
+            // without an explicit base already starts with the system MAC.
+            bool needsBaseMac = baseMacChanged || (has_mac && appliedMac == m_hostVlanMacs.end());
             bool replayBaseChange = warm_replay && vlan_state_ok && baseMacChanged;
             /* A warm replay keeps the host VLAN as it is until the update is applied. */
             bool skip_host_changes = warm_replay && vlan_state_ok;
@@ -612,8 +615,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             {
                 setHostVlanAdminState(vlan_id, admin_status);
             }
-            if (replayBaseChange ||
-                (!skip_host_changes && has_mac && (appliedMac == m_hostVlanMacs.end() || baseMacChanged)))
+            if (replayBaseChange || (!skip_host_changes && needsBaseMac))
             {
                 // intfmgrd owns the SVI address while an interface override is configured.
                 string overrideMac;
