@@ -6514,8 +6514,10 @@ namespace portsorch_test
     {
         static unsigned int creates, gets, removes;
         static bool applied;
+        static vector<sai_object_id_t> removed;
         creates = gets = removes = 0;
         applied = false;
+        removed.clear();
         sai_debug_counter_api_t api{};
         api.create_debug_counter = [](sai_object_id_t *oid, sai_object_id_t, uint32_t,
                                       const sai_attribute_t *) -> sai_status_t {
@@ -6525,18 +6527,19 @@ namespace portsorch_test
         api.get_debug_counter_attribute = [](sai_object_id_t oid, uint32_t count,
                                              sai_attribute_t *attribute) -> sai_status_t {
             ++gets;
-            EXPECT_EQ(oid, 1u);
+            EXPECT_TRUE(oid == 1u || oid == 3u || oid == 4u);
             EXPECT_EQ(count, 1u);
             EXPECT_EQ(attribute->id, SAI_DEBUG_COUNTER_ATTR_INDEX);
-            if (!applied)
+            if (!applied || oid == 3u)
             {
                 return SAI_STATUS_FAILURE;
             }
-            attribute->value.u32 = 7;
+            attribute->value.u32 = oid == 4u ? 6 : 7;
             return SAI_STATUS_SUCCESS;
         };
-        api.remove_debug_counter = [](sai_object_id_t) -> sai_status_t {
+        api.remove_debug_counter = [](sai_object_id_t oid) -> sai_status_t {
             ++removes;
+            removed.push_back(oid);
             return SAI_STATUS_SUCCESS;
         };
         struct RestoreApi
@@ -6558,7 +6561,11 @@ namespace portsorch_test
         ASSERT_EQ(orch->installDebugCounter("deleted", {{COUNTER_TYPE, SWITCH_INGRESS_DROPS}}), task_success);
         ASSERT_EQ(orch->addDropReason("deleted", "ACL_ANY"), task_success);
 
-        EXPECT_EQ(creates, 2u);
+        ASSERT_EQ(orch->installDebugCounter("rejected", {{COUNTER_TYPE, SWITCH_INGRESS_DROPS}}), task_success);
+        ASSERT_EQ(orch->addDropReason("rejected", "ACL_ANY"), task_success);
+        orch->m_counterNameToSwitchStatMap->hset("", "rejected", "stale-stat");
+
+        EXPECT_EQ(creates, 3u);
         EXPECT_EQ(gets, 0u);
         string stat;
         EXPECT_FALSE(orch->m_counterNameToSwitchStatMap->hget("", "retained", stat));
@@ -6571,15 +6578,25 @@ namespace portsorch_test
 
         applied = true;
         orch->onWarmBootEnd();
-        EXPECT_EQ(gets, 1u);
-        EXPECT_EQ(creates, 2u);
+        EXPECT_EQ(gets, 2u);
+        EXPECT_EQ(creates, 3u);
+        EXPECT_EQ(removed, (vector<sai_object_id_t>{2, 3}));
+        EXPECT_FALSE(orch->m_counterNameToSwitchStatMap->hget("", "rejected", stat));
         EXPECT_TRUE(orch->m_counterNameToSwitchStatMap->hget("", "retained", stat));
         EXPECT_EQ(stat, "SAI_SWITCH_STAT_IN_CONFIGURED_DROP_REASONS_7_DROPPED_PKTS");
         EXPECT_FALSE(orch->m_counterNameToSwitchStatMap->hget("", "deleted", stat));
         orch->onWarmBootEnd();
-        EXPECT_EQ(gets, 1u);
+        EXPECT_EQ(gets, 2u);
+
+        ASSERT_EQ(orch->installDebugCounter("rejected", {{COUNTER_TYPE, SWITCH_INGRESS_DROPS}}), task_success);
+        ASSERT_EQ(orch->addDropReason("rejected", "ACL_ANY"), task_success);
+        EXPECT_EQ(creates, 4u);
+        EXPECT_EQ(gets, 3u);
+        EXPECT_TRUE(orch->m_counterNameToSwitchStatMap->hget("", "rejected", stat));
+        EXPECT_EQ(stat, "SAI_SWITCH_STAT_IN_CONFIGURED_DROP_REASONS_6_DROPPED_PKTS");
         EXPECT_EQ(orch->uninstallDebugCounter("retained"), task_success);
-        EXPECT_EQ(removes, 2u);
+        EXPECT_EQ(orch->uninstallDebugCounter("rejected"), task_success);
+        EXPECT_EQ(removes, 4u);
     }
 
     TEST_F(PortsOrchTest, DebugDropMonitorToggle)
