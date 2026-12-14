@@ -48,6 +48,7 @@ extern string gMySwitchType;
 extern string gMyHostName;
 extern string gMyAsicName;
 extern bool gMultiAsicVoq;
+extern sai_debug_counter_api_t *sai_debug_counter_api;
 using ::testing::_;
 using ::testing::StrictMock;
 
@@ -6507,6 +6508,109 @@ namespace portsorch_test
         ASSERT_EQ((gPfcwdOrch<PfcWdDlrHandler, PfcWdDlrHandler>->m_pfcwd_ports.size()), 0);
 
 	_unhook_sai_switch_api();
+    }
+
+    TEST_F(PortsOrchTest, DebugCounterMonitorRemovesOnlyTheDeletedPort)
+    {
+        Table portTable(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &port : ports)
+        {
+            portTable.set(port.first, port.second);
+        }
+        portTable.set("PortConfigDone", {{"count", to_string(ports.size())}});
+        portTable.set("PortInitDone", {{"lanes", "0"}});
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+        vector<Port> physicalPorts;
+        for (const auto &entry : gPortsOrch->getAllPorts())
+        {
+            if (entry.second.m_type == Port::Type::PHY)
+            {
+                physicalPorts.push_back(entry.second);
+            }
+        }
+        ASSERT_GE(physicalPorts.size(), 2u);
+
+        static unordered_map<string, bool> monitorPolling;
+        monitorPolling.clear();
+        sai_switch_api_t switchApi = *sai_switch_api;
+        switchApi.set_switch_attribute = [](sai_object_id_t, const sai_attribute_t *attribute) -> sai_status_t {
+            if (attribute->id == SAI_REDIS_SWITCH_ATTR_FLEX_COUNTER)
+            {
+                const auto *parameter = static_cast<const sai_redis_flex_counter_parameter_t *>(attribute->value.ptr);
+                string key(reinterpret_cast<const char *>(parameter->counter_key.list));
+                if (key.find(string(DEBUG_DROP_MONITOR_FLEX_COUNTER_GROUP) + ":") == 0)
+                {
+                    monitorPolling[key] = parameter->counter_ids.list != nullptr;
+                }
+            }
+            return SAI_STATUS_SUCCESS;
+        };
+        sai_debug_counter_api_t debugApi{};
+        debugApi.create_debug_counter = [](sai_object_id_t *oid, sai_object_id_t, uint32_t,
+                                           const sai_attribute_t *) -> sai_status_t {
+            *oid = 1;
+            return SAI_STATUS_SUCCESS;
+        };
+        debugApi.get_debug_counter_attribute = [](sai_object_id_t, uint32_t, sai_attribute_t *attribute) -> sai_status_t {
+            attribute->value.u32 = 6;
+            return SAI_STATUS_SUCCESS;
+        };
+        debugApi.remove_debug_counter = [](sai_object_id_t) -> sai_status_t {
+            return SAI_STATUS_SUCCESS;
+        };
+        struct RestoreApis
+        {
+            sai_switch_api_t *switchOriginal;
+            sai_debug_counter_api_t *debugOriginal;
+            ~RestoreApis()
+            {
+                sai_switch_api = switchOriginal;
+                sai_debug_counter_api = debugOriginal;
+            }
+        } restore{sai_switch_api, sai_debug_counter_api};
+        sai_switch_api = &switchApi;
+        sai_debug_counter_api = &debugApi;
+
+        auto *orch = gDebugCounterOrch;
+        struct CounterOwner
+        {
+            DebugCounterOrch *orch;
+            ~CounterOwner()
+            {
+                orch->debug_counters.erase("retained");
+            }
+        } counterOwner{orch};
+        orch->supported_counter_types.insert(PORT_INGRESS_DROPS);
+        orch->supported_ingress_drop_reasons.insert("ACL_ANY");
+        orch->debug_monitor_enabled = true;
+        ASSERT_EQ(orch->installDebugCounter("retained", {{COUNTER_TYPE, PORT_INGRESS_DROPS}}), task_success);
+        ASSERT_EQ(orch->addDropReason("retained", "ACL_ANY"), task_success);
+
+        string stat;
+        ASSERT_TRUE(orch->m_counterNameToPortStatMap->hget("", "retained", stat));
+        ASSERT_EQ(orch->portDebugMonitorStatIds.count(stat), 1u);
+        string prefix = string(DEBUG_DROP_MONITOR_FLEX_COUNTER_GROUP) + ":";
+        string removed = prefix + sai_serialize_object_id(physicalPorts[0].m_port_id);
+        string remaining = prefix + sai_serialize_object_id(physicalPorts[1].m_port_id);
+        ASSERT_TRUE(monitorPolling.at(removed));
+        ASSERT_TRUE(monitorPolling.at(remaining));
+
+        PortUpdate update = {physicalPorts[0], false};
+        orch->update(SUBJECT_TYPE_PORT_CHANGE, &update);
+        ASSERT_EQ(orch->portDebugMonitorStatIds.count(stat), 1u);
+        EXPECT_FALSE(monitorPolling.at(removed));
+        EXPECT_TRUE(monitorPolling.at(remaining));
+
+        orch->update(SUBJECT_TYPE_PORT_CHANGE, &update);
+        EXPECT_FALSE(monitorPolling.at(removed));
+        EXPECT_TRUE(monitorPolling.at(remaining));
+        EXPECT_EQ(orch->uninstallDebugCounter("retained"), task_success);
+        EXPECT_EQ(orch->portDebugMonitorStatIds.count(stat), 0u);
     }
 
     TEST_F(PortsOrchTest, DebugDropMonitorToggle)
