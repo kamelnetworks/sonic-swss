@@ -429,9 +429,9 @@ namespace vlanmgr_mtu_ut
         const string newBaseMac = "02:00:00:00:00:12";
         mockCallArgs.clear();
         setVlan({{"vlanid", "100"}, {"mac", newBaseMac}});
-        EXPECT_EQ(countCommands("Bridge address"), 1);
+        EXPECT_EQ(countCommands("Bridge address"), 0);
         EXPECT_EQ(countCommands("Vlan100 address"), 0);
-        EXPECT_EQ(countCommands("Bridge down"), 1);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
         ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", value));
         EXPECT_EQ(value, newBaseMac);
     }
@@ -450,7 +450,8 @@ namespace vlanmgr_mtu_ut
         string appliedMac;
         ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
         EXPECT_EQ(appliedMac, systemMac);
-        EXPECT_EQ(countCommands("Bridge address \"" + systemMac + "\""), 1);
+        EXPECT_EQ(countCommands("Bridge address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
         EXPECT_EQ(countCommands("Vlan100 address"), 0);
 
         mockCallArgs.clear();
@@ -515,7 +516,8 @@ namespace vlanmgr_mtu_ut
         string appliedMac;
         ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
         EXPECT_EQ(appliedMac, latestBase);
-        EXPECT_EQ(countCommands("Bridge address"), 1);
+        EXPECT_EQ(countCommands("Bridge address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
         EXPECT_EQ(countCommands("Vlan100 address"), 0);
     }
 
