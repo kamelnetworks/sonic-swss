@@ -10,6 +10,7 @@
 #include "mock_response_publisher.h"
 #include "mock_sai_api.h"
 #include "bulker.h"
+#include "portal.h"
 
 extern string gMySwitchType;
 extern bool gEnableFibSuppress;
@@ -1285,6 +1286,91 @@ namespace routeorch_test
         ASSERT_TRUE(route_nhg.desired_nhg_key == desired_nhg);
     }
 
+    TEST_F(RouteOrchTest, RefusedGroupUsesResolvedFallbackAndDoesNotRemoveNullGroup)
+    {
+        const string prefix = "6.6.7.0/24";
+        const NextHopGroupKey group("10.0.0.2@Ethernet0,10.0.0.3@Ethernet0");
+        auto *consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        const auto initialGroupCount = gRouteOrch->m_nextHopGroupCount;
+
+        EXPECT_CALL(*mock_sai_next_hop_group_api, create_next_hop_group(_, _, _, _))
+            .WillOnce(Return(SAI_STATUS_NOT_SUPPORTED));
+        EXPECT_CALL(*mock_sai_next_hop_group_api, remove_next_hop_group(_)).Times(0);
+        sai_object_id_t actualNextHop = SAI_NULL_OBJECT_ID;
+        EXPECT_CALL(*mock_sai_route_api, create_route_entries(_, _, _, _, _, _))
+            .WillOnce(::testing::Invoke(
+                [&actualNextHop](uint32_t count, const sai_route_entry_t *, const uint32_t *attrCount,
+                                 const sai_attribute_t **attrs, sai_bulk_op_error_mode_t,
+                                 sai_status_t *statuses) -> sai_status_t
+                {
+                    for (uint32_t i = 0; i < count; i++)
+                    {
+                        for (uint32_t j = 0; j < attrCount[i]; j++)
+                        {
+                            if (attrs[i][j].id == SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID)
+                            {
+                                actualNextHop = attrs[i][j].value.oid;
+                            }
+                        }
+                        statuses[i] = SAI_STATUS_SUCCESS;
+                    }
+                    return SAI_STATUS_SUCCESS;
+                }));
+
+        std::deque<KeyOpFieldsValuesTuple> entries{
+            {prefix, SET_COMMAND, {{"ifname", "Ethernet0,Ethernet0"}, {"nexthop", "10.0.0.2,10.0.0.3"}}}
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        EXPECT_NE(actualNextHop, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(gRouteOrch->m_nextHopGroupCount, initialGroupCount);
+        EXPECT_FALSE(gRouteOrch->hasNextHopGroup(group));
+        const auto &routes = gRouteOrch->m_syncdRoutes.at(gVirtualRouterId);
+        auto route = routes.find(IpPrefix(prefix));
+        ASSERT_NE(route, routes.end());
+        EXPECT_EQ(route->second.nhg_key.getSize(), 1u);
+        EXPECT_EQ(route->second.desired_nhg_key, group);
+        Table fallbackTable(m_state_db.get(), "ROUTE_FALLBACK_TABLE");
+        vector<FieldValueTuple> fallbackFields;
+        ASSERT_TRUE(fallbackTable.get(prefix, fallbackFields));
+        EXPECT_THAT(fallbackFields, ::testing::UnorderedElementsAre(
+            FieldValueTuple("desired_nexthops", "2"), FieldValueTuple("programmed_nexthops", "1")));
+
+        entries = {{prefix, DEL_COMMAND, {}}};
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        EXPECT_EQ(routes.count(IpPrefix(prefix)), 0u);
+        EXPECT_FALSE(gRouteOrch->hasNextHopGroup(group));
+        EXPECT_EQ(gRouteOrch->m_nextHopGroupCount, initialGroupCount);
+        EXPECT_FALSE(fallbackTable.get(prefix, fallbackFields));
+    }
+
+    TEST_F(RouteOrchTest, SuccessfulGroupCreateWithoutObjectLeavesNoGroupOrMembers)
+    {
+        const NextHopGroupKey group("10.0.0.2@Ethernet0,10.0.0.3@Ethernet0");
+        const auto initialGroupCount = gRouteOrch->m_nextHopGroupCount;
+        const auto crmUsed = [](CrmResourceType type)
+        {
+            const auto &counters = Portal::CrmOrchInternal::getMutableResourceMap(gCrmOrch).at(type).countersMap;
+            const auto it = counters.find("STATS");
+            return it == counters.end() ? 0u : it->second.usedCounter;
+        };
+        const auto initialCrmGroups = crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP);
+        const auto initialCrmMembers = crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER);
+        EXPECT_CALL(*mock_sai_next_hop_group_api, create_next_hop_group(_, _, _, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(SAI_NULL_OBJECT_ID),
+                                       Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(*mock_sai_next_hop_group_api, remove_next_hop_group(_)).Times(0);
+
+        EXPECT_FALSE(gRouteOrch->addNextHopGroup(group));
+        EXPECT_FALSE(gRouteOrch->hasNextHopGroup(group));
+        EXPECT_EQ(gRouteOrch->m_nextHopGroupCount, initialGroupCount);
+        EXPECT_EQ(crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP), initialCrmGroups);
+        EXPECT_EQ(crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER), initialCrmMembers);
+    }
+
     TEST_F(RouteOrchTest, RouteOrchTestTempRouteNoReRandomizeWhenUnchanged)
     {
         // Test that re-randomization doesn't occur when:
@@ -1580,6 +1666,9 @@ namespace routeorch_test
         ASSERT_NE(it, gRouteOrch->m_syncdRoutes[gVirtualRouterId].end());
         ASSERT_EQ(it->second.nhg_key.getSize(), 1);  // Single nexthop (temp)
         ASSERT_EQ(it->second.desired_nhg_key.getSize(), 3);  // Desired has 3
+        Table fallbackTable(m_state_db.get(), "ROUTE_FALLBACK_TABLE");
+        vector<FieldValueTuple> fallbackFields;
+        ASSERT_TRUE(fallbackTable.get(prefix.to_string(), fallbackFields));
 
         // Capture which nexthop was initially selected. Keep a copy because route state
         // is updated later and references into nhg_key can become stale.
@@ -1723,6 +1812,7 @@ namespace routeorch_test
         
         // desired_nhg_key is empty: route now directly points to NHG (no longer a temp route)
         ASSERT_EQ(it->second.desired_nhg_key.getSize(), 0);
+        EXPECT_FALSE(fallbackTable.get(prefix.to_string(), fallbackFields));
     }
 
     TEST_F(RouteOrchTest, RouteOrch_RemoveRoutePrefixRunsAsyncPublisherFlush)
