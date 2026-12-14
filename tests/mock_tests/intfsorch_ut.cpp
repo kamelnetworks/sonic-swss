@@ -469,7 +469,8 @@ namespace intfsorch_test
         MacAddress effectiveMac = baseMac;
         MacAddress appliedOverride;
 
-        for (auto status : {SAI_STATUS_ITEM_NOT_FOUND, SAI_STATUS_INSUFFICIENT_RESOURCES})
+        const sai_status_t failureStatuses[] = {SAI_STATUS_ITEM_NOT_FOUND, SAI_STATUS_INSUFFICIENT_RESOURCES};
+        for (const auto status : failureStatuses)
         {
             const MacAddress desiredMac(status == SAI_STATUS_ITEM_NOT_FOUND ?
                                         "02:00:00:00:00:11" : "02:00:00:00:00:12");
