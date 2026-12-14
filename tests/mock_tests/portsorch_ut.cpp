@@ -6510,6 +6510,85 @@ namespace portsorch_test
 	_unhook_sai_switch_api();
     }
 
+    TEST_F(PortsOrchTest, DebugDropMonitorToggle)
+    {
+        // setup the tables with data
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+
+        // Get SAI default ports to populate DB
+        auto ports = ut_helper::getInitialSaiPorts();
+
+        // Populate port table with SAI ports
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+
+        // refill consumer
+        gPortsOrch->addExistingData(&portTable);
+
+        // Apply configuration :
+        //  create ports
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        // Apply configuration again
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+        // Check if default status is disabled
+        ASSERT_TRUE(!gDebugCounterOrch->getDebugMonitorStatus());
+
+        // Set status to enabled
+        entries.clear();
+        entries.push_back({ "CONFIG", "SET", {
+            { "status", "enabled" }
+        } });
+        auto DebugCounterConsumer = dynamic_cast<Consumer *>(gDebugCounterOrch->getExecutor("DEBUG_DROP_MONITOR"));
+        DebugCounterConsumer->addToSync(entries);
+        static_cast<Orch*>(gDebugCounterOrch)->doTask();
+        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
+        entries.clear();
+
+        // Set status with an invalid value
+        entries.push_back({ "CONFIG", "SET", {
+            { "status", "turnoff" }
+        } });
+        DebugCounterConsumer->addToSync(entries);
+        static_cast<Orch*>(gDebugCounterOrch)->doTask();
+        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
+        entries.clear();
+
+        // Set an unsupported attribute
+        entries.push_back({ "CONFIG", "SET", {
+            { "enable", "false" }
+        } });
+        DebugCounterConsumer->addToSync(entries);
+        static_cast<Orch*>(gDebugCounterOrch)->doTask();
+        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
+        entries.clear();
+
+        // Use an unsupported operation type
+        entries.push_back({ "CONFIG", "GET", {
+            { "status", "disable" }
+        } });
+        DebugCounterConsumer->addToSync(entries);
+        static_cast<Orch*>(gDebugCounterOrch)->doTask();
+        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
+        entries.clear();
+
+        // Set status back to disabled
+        entries.push_back({ "CONFIG", "SET", {
+            { "status", "disabled" }
+        } });
+        DebugCounterConsumer->addToSync(entries);
+        static_cast<Orch*>(gDebugCounterOrch)->doTask();
+        ASSERT_TRUE(!gDebugCounterOrch->getDebugMonitorStatus());
+        entries.clear();
+    }
+
     TEST_F(PortsOrchTest, DebugCounterMonitorRemovesOnlyTheDeletedPort)
     {
         Table portTable(m_app_db.get(), APP_PORT_TABLE_NAME);
@@ -6611,85 +6690,6 @@ namespace portsorch_test
         EXPECT_TRUE(monitorPolling.at(remaining));
         EXPECT_EQ(orch->uninstallDebugCounter("retained"), task_success);
         EXPECT_EQ(orch->portDebugMonitorStatIds.count(stat), 0u);
-    }
-
-    TEST_F(PortsOrchTest, DebugDropMonitorToggle)
-    {
-        // setup the tables with data
-        std::deque<KeyOpFieldsValuesTuple> entries;
-        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
-
-        // Get SAI default ports to populate DB
-        auto ports = ut_helper::getInitialSaiPorts();
-
-        // Populate port table with SAI ports
-        for (const auto &it : ports)
-        {
-            portTable.set(it.first, it.second);
-        }
-        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
-        portTable.set("PortInitDone", { { "lanes", "0" } });
-
-        // refill consumer
-        gPortsOrch->addExistingData(&portTable);
-
-        // Apply configuration :
-        //  create ports
-        static_cast<Orch *>(gPortsOrch)->doTask();
-        // Apply configuration again
-        static_cast<Orch *>(gPortsOrch)->doTask();
-
-        ASSERT_TRUE(gPortsOrch->allPortsReady());
-
-        // Check if default status is disabled
-        ASSERT_TRUE(!gDebugCounterOrch->getDebugMonitorStatus());
-
-        // Set status to enabled
-        entries.clear();
-        entries.push_back({ "CONFIG", "SET", {
-            { "status", "enabled" }
-        } });
-        auto DebugCounterConsumer = dynamic_cast<Consumer *>(gDebugCounterOrch->getExecutor("DEBUG_DROP_MONITOR"));
-        DebugCounterConsumer->addToSync(entries);
-        static_cast<Orch*>(gDebugCounterOrch)->doTask();
-        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
-        entries.clear();
-
-        // Set status with an invalid value
-        entries.push_back({ "CONFIG", "SET", {
-            { "status", "turnoff" }
-        } });
-        DebugCounterConsumer->addToSync(entries);
-        static_cast<Orch*>(gDebugCounterOrch)->doTask();
-        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
-        entries.clear();
-
-        // Set an unsupported attribute
-        entries.push_back({ "CONFIG", "SET", {
-            { "enable", "false" }
-        } });
-        DebugCounterConsumer->addToSync(entries);
-        static_cast<Orch*>(gDebugCounterOrch)->doTask();
-        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
-        entries.clear();
-
-        // Use an unsupported operation type
-        entries.push_back({ "CONFIG", "GET", {
-            { "status", "disable" }
-        } });
-        DebugCounterConsumer->addToSync(entries);
-        static_cast<Orch*>(gDebugCounterOrch)->doTask();
-        ASSERT_TRUE(gDebugCounterOrch->getDebugMonitorStatus());
-        entries.clear();
-
-        // Set status back to disabled
-        entries.push_back({ "CONFIG", "SET", {
-            { "status", "disabled" }
-        } });
-        DebugCounterConsumer->addToSync(entries);
-        static_cast<Orch*>(gDebugCounterOrch)->doTask();
-        ASSERT_TRUE(!gDebugCounterOrch->getDebugMonitorStatus());
-        entries.clear();
     }
 
     TEST_F(PortsOrchTest, PfcZeroBufferHandler)
