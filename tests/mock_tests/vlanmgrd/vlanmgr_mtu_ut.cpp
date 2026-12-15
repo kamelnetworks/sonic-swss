@@ -653,6 +653,7 @@ namespace vlanmgr_mtu_ut
             ADDR_SHOW_CMD,
             set + "down",
             set + "address \"" + mac + "\"",
+            fdbCmd("replace", mac),
             set + "up",
             "/sbin/ip -6 address add \"fe80::1/64\" dev \"Vlan100\"",
         }));
@@ -683,7 +684,8 @@ namespace vlanmgr_mtu_ut
         mock_set_mac_rc = 1;
         /* Orch::doTask() logs the failure and keeps the update pending */
         setVlan(withMac, 1);
-        const vector<string> cycle{
+        /* The rejected write leaves the bridge alone */
+        const vector<string> failed{
             SET_MTU_CMD + "9100",
             LINK_SHOW_CMD,
             ADDR_SHOW_CMD,
@@ -691,14 +693,22 @@ namespace vlanmgr_mtu_ut
             set + "address \"" + mac + "\"",
             set + "up",
         };
-        EXPECT_EQ(mockCallArgs, cycle);
+        EXPECT_EQ(mockCallArgs, failed);
 
         /* The retry applies the MAC once the kernel accepts it */
         mock_set_mac_rc = 0;
         mockCallArgs.clear();
         m_vlanMgr->doTask();
         EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
-        EXPECT_EQ(mockCallArgs, cycle);
+        EXPECT_EQ(mockCallArgs, vector<string>({
+            SET_MTU_CMD + "9100",
+            LINK_SHOW_CMD,
+            ADDR_SHOW_CMD,
+            set + "down",
+            set + "address \"" + mac + "\"",
+            fdbCmd("replace", mac),
+            set + "up",
+        }));
         string appliedMac;
         ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
         EXPECT_EQ(appliedMac, mac);
