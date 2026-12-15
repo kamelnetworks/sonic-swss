@@ -504,7 +504,11 @@ namespace intfmgr_ut
         EXPECT_LT(down, write);
         EXPECT_LT(write, up);
         EXPECT_LT(up, static_cast<std::ptrdiff_t>(mockCallArgs.size()));
-        EXPECT_FALSE(commandWasIssued("Bridge"));
+        EXPECT_FALSE(commandWasIssued("link set Bridge"));
+        // The bridge's local entry goes from the override to the base.
+        EXPECT_LT(write, issuedAt("bridge fdb replace " + latestBase + " dev Bridge vlan 100 permanent"));
+        EXPECT_NE(issuedAt("bridge fdb del " + overrideMac + " dev Bridge vlan 100 permanent"),
+                  static_cast<std::ptrdiff_t>(mockCallArgs.size()));
         ASSERT_TRUE(app.hget(vlan, "mac_addr", mac));
         EXPECT_EQ(mac, zero);
 
@@ -558,6 +562,63 @@ namespace intfmgr_ut
         EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:cc"}}, SET_COMMAND));
         EXPECT_EQ(Vlan100Mac, "02:00:00:00:00:cc");
         EXPECT_FALSE(commandWasIssued("\"Vlan100\" up"));
+    }
+
+    // A MAC other than the system's needs the bridge's local entry for its VLAN,
+    // or the kernel floods frames for the SVI out of the member ports.
+    TEST_F(IntfMgrTest, VlanOverrideHasLocalBridgeEntryUntilChangedOrRemoved)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mgr.m_stateVlanTable.set("Vlan100", {{"state", "ok"}});
+        const std::vector<std::string> keys{"Vlan100"};
+        const auto fdb = [](const std::string &op, const std::string &mac) {
+            return "bridge fdb " + op + " " + mac + " dev Bridge vlan 100 permanent";
+        };
+        const auto fdbCommands = []() {
+            std::vector<std::string> cmds;
+            for (const auto &cmd : mockCallArgs)
+            {
+                if (cmd.find("bridge fdb") == 0)
+                {
+                    cmds.push_back(cmd);
+                }
+            }
+            return cmds;
+        };
+
+        gMacAddress = swss::MacAddress("00:11:22:33:44:55");
+        Vlan100Mac = "02:00:00:00:00:01";
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:AA"}}, SET_COMMAND));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({
+            fdb("replace", "02:00:00:00:00:aa"), fdb("del", "02:00:00:00:00:01")}));
+
+        // A change moves the entry
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:bb"}}, SET_COMMAND));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({
+            fdb("replace", "02:00:00:00:00:bb"), fdb("del", "02:00:00:00:00:aa")}));
+
+        // A repeat leaves the interface alone and only makes sure the entry is there
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:BB"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" down"));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({fdb("replace", "02:00:00:00:00:bb")}));
+
+        // Removing the override puts the base back, and the entry goes with the override
+        mgr.m_cfgVlanTable.set("Vlan100", {{"mac", "02:00:00:00:00:12"}});
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({
+            fdb("replace", "02:00:00:00:00:12"), fdb("del", "02:00:00:00:00:bb")}));
+
+        // The system MAC has its entry already, whichever way it is reached
+        const std::string systemMac = gMacAddress.to_string();
+        mgr.m_cfgVlanTable.del("Vlan100");
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
+        EXPECT_EQ(Vlan100Mac, systemMac);
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({fdb("del", "02:00:00:00:00:12")}));
     }
 
     TEST_F(IntfMgrTest, RestoringVlanBaseMacKeepsAdminDownSviDown)

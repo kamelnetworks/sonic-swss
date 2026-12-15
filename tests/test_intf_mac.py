@@ -150,8 +150,25 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
         action()
         assert carrier_changes() == before
 
+    def check_bridge_fdb(vid, mac):
+        # A MAC other than the system's needs the bridge's local entry for its
+        # VLAN, as the system MAC has. Without it the kernel treats the SVI
+        # MAC as unknown unicast and floods it out of the member ports. Only
+        # the effective MAC may have one.
+        def read_fdb():
+            rc, output = dvs.runcmd("bridge -j fdb show dev Bridge")
+            if rc:
+                return False, output
+            local = {entry["mac"].lower() for entry in json.loads(output)
+                     if entry.get("vlan") == vid and entry.get("master") == "Bridge"
+                     and "permanent" in entry.get("state", "permanent")}
+            return local - {system_mac} == ({mac} - {system_mac}), local
+
+        wait_for_result(read_fdb)
+
     def check_svi(mtu, vlan_mac, svi_mac):
         app.wait_for_field_match("VLAN_TABLE", vlan, {"mtu": str(mtu), "mac": vlan_mac})
+        check_bridge_fdb(332, svi_mac)
 
         def read_rif():
             fields = asic.get_entry(rif_table, rif_oid)
@@ -179,6 +196,7 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
 
     def check_other_vlan(mac):
         app.wait_for_field_match("VLAN_TABLE", other_vlan, {"mac": mac})
+        check_bridge_fdb(333, mac)
 
         def read_link():
             rc, output = dvs.runcmd(f"ip -j link show dev {other_vlan}")
@@ -269,6 +287,9 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
         config.update_entry("PORT", port, {"admin_status": old_admin})
         if vlan_oid:
             asic.wait_for_deleted_entry(vlan_table, vlan_oid)
+        # Deleting a VLAN must not leave its MAC entries in the bridge.
+        check_bridge_fdb(332, system_mac)
+        check_bridge_fdb(333, system_mac)
 
 
 class TestLagRouterInterfaceMac(object):

@@ -1,6 +1,7 @@
 #include <string.h>
 #include <arpa/inet.h>
 #include <sstream>
+#include <algorithm>
 #include <cstdint>
 #include "logger.h"
 #include "producerstatetable.h"
@@ -88,6 +89,32 @@ std::vector<std::string> configuredLinkLocals(const std::string &link, const std
         prefixes.push_back(prefix);
     }
     return prefixes;
+}
+
+/* The MAC in the output of "ip -o link show dev X", in lower case, or empty. */
+std::string linkMac(const std::string &link)
+{
+    const std::string tag = " link/ether ";
+    auto pos = link.find(tag);
+    if (pos == std::string::npos)
+    {
+        return "";
+    }
+    std::string mac = link.substr(pos + tag.size(), 17);
+    std::transform(mac.begin(), mac.end(), mac.begin(), ::tolower);
+    if (mac.size() != 17)
+    {
+        return "";
+    }
+    for (size_t i = 0; i < mac.size(); i++)
+    {
+        const bool colon = (i % 3) == 2;
+        if (colon ? mac[i] != ':' : !isxdigit(static_cast<unsigned char>(mac[i])))
+        {
+            return "";
+        }
+    }
+    return mac;
 }
 
 bool parseMtu(const std::string &mtu, uint32_t &mtu_value)
@@ -269,10 +296,46 @@ bool VlanMgr::removeHostVlan(int vlan_id)
       + IP_CMD + " link del " + VLAN_PREFIX + std::to_string(vlan_id) + " && "
       + BRIDGE_CMD + " vlan del vid " + std::to_string(vlan_id) + " dev " + DOT1Q_BRIDGE_NAME + " self\"";
 
-    std::string res;
+    // A MAC of this VLAN that differs from the Bridge's has a local entry in
+    // the bridge, which the kernel does not drop with the VLAN.
+    std::string link, res;
+    swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(VLAN_PREFIX + std::to_string(vlan_id)), link);
+    const std::string mac = linkMac(link);
+
     EXEC_WITH_ERROR_THROW(cmds, res);
 
+    setHostVlanFdb(vlan_id, "del", mac);
+
     return true;
+}
+
+/*
+ * The Bridge's own MAC has a local entry per VLAN, which makes the bridge
+ * deliver frames for it to the host instead of flooding them. A VLAN interface
+ * with another MAC needs the same entry, or the bridge treats its MAC as an
+ * unknown unicast address and copies every frame to the other member ports in
+ * software. The system MAC already has its entry and is skipped.
+ */
+void VlanMgr::setHostVlanFdb(int vlan_id, const string &op, const string &mac)
+{
+    SWSS_LOG_ENTER();
+
+    string lower = mac;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower.empty() || lower == gMacAddress.to_string())
+    {
+        return;
+    }
+
+    // /sbin/bridge fdb {{replace|del}} {{mac}} dev Bridge vlan {{vlan_id}} permanent
+    const std::string cmd = std::string(BRIDGE_CMD) + " fdb " + op + " " + shellquote(lower) + " dev " +
+                            DOT1Q_BRIDGE_NAME + " vlan " + std::to_string(vlan_id) + " permanent";
+    std::string res;
+    int ret = swss::exec(cmd, res);
+    if (ret != 0)
+    {
+        SWSS_LOG_ERROR("Command '%s' failed with rc %d: %s", cmd.c_str(), ret, res.c_str());
+    }
 }
 
 bool VlanMgr::setHostVlanAdminState(int vlan_id, const string &admin_status)
@@ -326,10 +389,12 @@ bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
      * that stays down: its addresses are gone already and come back with it.
      */
     std::vector<std::string> linkLocals;
+    std::string link;
+    swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(dev), link);
+    const std::string oldMac = linkMac(link);
     if (admin_up)
     {
-        std::string link, addrs;
-        swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(dev), link);
+        std::string addrs;
         if (swss::exec(std::string(IP_CMD) + " -6 -o address show dev " + shellquote(dev) + " scope link", addrs) == 0)
         {
             linkLocals = configuredLinkLocals(link, addrs);
@@ -377,6 +442,15 @@ bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
             }
         }
         throw;
+    }
+
+    // Move the bridge's local entry along with the MAC.
+    std::string newMac = mac;
+    std::transform(newMac.begin(), newMac.end(), newMac.begin(), ::tolower);
+    setHostVlanFdb(vlan_id, "replace", newMac);
+    if (oldMac != newMac)
+    {
+        setHostVlanFdb(vlan_id, "del", oldMac);
     }
 
     if (admin_up)

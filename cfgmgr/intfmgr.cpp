@@ -205,14 +205,65 @@ bool IntfMgr::hasLinkMac(const string &alias, const string &mac_str)
            link.find(" link/ether " + mac + " ") != string::npos;
 }
 
+// The MAC of the netdev, in lower case, or empty when it can't be read.
+string IntfMgr::getLinkMac(const string &alias)
+{
+    string link;
+    if (swss::exec(IP_CMD " -o link show dev " + shellquote(alias), link) != 0)
+    {
+        return "";
+    }
+    const string tag = " link/ether ";
+    auto pos = link.find(tag);
+    if (pos == string::npos)
+    {
+        return "";
+    }
+    string mac = link.substr(pos + tag.size(), 17);
+    std::transform(mac.begin(), mac.end(), mac.begin(), ::tolower);
+    if (mac.size() != 17)
+    {
+        return "";
+    }
+    for (size_t i = 0; i < mac.size(); i++)
+    {
+        const bool colon = (i % 3) == 2;
+        if (colon ? mac[i] != ':' : !isxdigit(static_cast<unsigned char>(mac[i])))
+        {
+            return "";
+        }
+    }
+    return mac;
+}
+
+// A MAC that differs from the Bridge's own is not a local address of the
+// Linux bridge unless it has a local entry for the VLAN, as the system MAC has.
+// Without it the bridge floods frames for the SVI out of the member ports in
+// software. Move the entry along with the MAC. The system MAC is skipped.
+void IntfMgr::syncVlanFdb(const string &alias, const string &oldMac, const string &newMac)
+{
+    string newLower = newMac;
+    std::transform(newLower.begin(), newLower.end(), newLower.begin(), ::tolower);
+    setSagFdbEntry("replace", alias, newLower);
+    if (!oldMac.empty() && oldMac != newLower)
+    {
+        setSagFdbEntry("del", alias, oldMac);
+    }
+}
+
 // The kernel only regenerates the IPv6 link-local address from a new MAC on
 // admin up, so cycle this VLAN interface unless it is configured down.
 bool IntfMgr::cycleVlanMac(const string &alias, const string &mac_str)
 {
     string adminStatus;
     m_cfgVlanTable.hget(alias, "admin_status", adminStatus);
+    const string oldMac = getLinkMac(alias);
     setIntfState(alias, false);
     const bool written = setIntfMac(alias, mac_str);
+    if (written)
+    {
+        syncVlanFdb(alias, oldMac, mac_str);
+    }
     if (adminStatus != "down")
     {
         setIntfState(alias, true);
@@ -240,9 +291,20 @@ bool IntfMgr::restoreVlanBaseMac(const string &alias, bool cycle)
     const string mac = baseMac.to_string();
     if (hasLinkMac(alias, mac))
     {
+        syncVlanFdb(alias, "", mac);
         return true;
     }
-    return cycle ? cycleVlanMac(alias, mac) : setIntfMac(alias, mac);
+    if (cycle)
+    {
+        return cycleVlanMac(alias, mac);
+    }
+    // The caller took the entry of the MAC it replaces out of the bridge.
+    const bool written = setIntfMac(alias, mac);
+    if (written)
+    {
+        syncVlanFdb(alias, "", mac);
+    }
+    return written;
 }
 
 void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
@@ -1182,6 +1244,11 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
             else if (!hasLinkMac(alias, mac))
             {
                 cycleVlanMac(alias, mac);
+            }
+            else
+            {
+                // Make sure the bridge still has its local entry for it.
+                syncVlanFdb(alias, "", mac);
             }
         }
         else

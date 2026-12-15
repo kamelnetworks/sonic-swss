@@ -47,6 +47,8 @@ private:
     void setIntfVrf(const std::string &alias, const std::string &vrfName);
     bool setIntfMac(const std::string &alias, const std::string &macAddr);
     bool hasLinkMac(const std::string &alias, const std::string &macAddr);
+    std::string getLinkMac(const std::string &alias);
+    void syncVlanFdb(const std::string &alias, const std::string &oldMac, const std::string &newMac);
     bool cycleVlanMac(const std::string &alias, const std::string &macAddr);
     bool restoreVlanBaseMac(const std::string &alias, bool cycle = true);
     bool setIntfMpls(const std::string &alias, const std::string &mpls);
