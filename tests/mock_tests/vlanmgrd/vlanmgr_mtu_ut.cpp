@@ -525,13 +525,25 @@ namespace vlanmgr_mtu_ut
 
         mockCallArgs.clear();
         mock_set_mac_rc = 1;
-        EXPECT_THROW(setVlan(withMac), std::runtime_error);
-        EXPECT_EQ(mockCallArgs, vector<string>({
+        /* Orch::doTask() logs the failure and keeps the update pending */
+        setVlan(withMac, 1);
+        const vector<string> cycle{
             SET_MTU_CMD + "9100",
             set + "down",
             set + "address \"" + mac + "\"",
             set + "up",
-        }));
+        };
+        EXPECT_EQ(mockCallArgs, cycle);
+
+        /* The retry applies the MAC once the kernel accepts it */
+        mock_set_mac_rc = 0;
+        mockCallArgs.clear();
+        m_vlanMgr->doTask();
+        EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
+        EXPECT_EQ(mockCallArgs, cycle);
+        string appliedMac;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, mac);
     }
 
     TEST_F(VlanMgrMtuTest, WarmReplayKeepsHostMacOnNextMtuUpdate)
