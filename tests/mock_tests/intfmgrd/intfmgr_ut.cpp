@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include "../mock_table.h"
 #include "macaddress.h"
+#include <algorithm>
 #define private public
 #include "warm_restart.h"
 #include "intfmgr.h"
@@ -489,9 +490,21 @@ namespace intfmgr_ut
         EXPECT_EQ(Vlan100Mac, overrideMac);
 
         FailVlanMacWrite = false;
+        mockCallArgs.clear();
         mgr.doTask();
         EXPECT_TRUE(consumer->m_toSync.empty());
         EXPECT_EQ(Vlan100Mac, latestBase);
+        // Only this SVI is cycled, so that its link-local follows the new MAC.
+        const auto issuedAt = [](const std::string &cmd) {
+            return std::find(mockCallArgs.begin(), mockCallArgs.end(), cmd) - mockCallArgs.begin();
+        };
+        const auto down = issuedAt("/sbin/ip link set \"Vlan100\" down");
+        const auto write = issuedAt("/sbin/ip link set Vlan100 address " + latestBase);
+        const auto up = issuedAt("/sbin/ip link set \"Vlan100\" up");
+        EXPECT_LT(down, write);
+        EXPECT_LT(write, up);
+        EXPECT_LT(up, static_cast<std::ptrdiff_t>(mockCallArgs.size()));
+        EXPECT_FALSE(commandWasIssued("Bridge"));
         ASSERT_TRUE(app.hget(vlan, "mac_addr", mac));
         EXPECT_EQ(mac, zero);
 
@@ -500,6 +513,17 @@ namespace intfmgr_ut
         ASSERT_EQ(mgr.addExistingData(&mgr.m_cfgVlanIntfTable), 1);
         mgr.doTask();
         EXPECT_FALSE(commandWasIssued("Vlan100 address"));
+    }
+
+    TEST_F(IntfMgrTest, RestoringVlanBaseMacKeepsAdminDownSviDown)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mgr.m_cfgVlanTable.set("Vlan100", {{"mac", "02:00:00:00:00:12"}, {"admin_status", "down"}});
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
+        EXPECT_EQ(Vlan100Mac, "02:00:00:00:00:12");
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" up"));
     }
 
     TEST_F(IntfMgrTest, WarmReplayReconcilesRetainedVlanOverrideWithLatestBase)

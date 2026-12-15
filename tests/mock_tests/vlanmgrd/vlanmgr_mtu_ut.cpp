@@ -464,8 +464,48 @@ namespace vlanmgr_mtu_ut
         setVlan({{"vlanid", "100"}, {"mac", baseMac}});
         ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
         EXPECT_EQ(appliedMac, baseMac);
-        EXPECT_EQ(countCommands("Bridge address \"" + baseMac + "\""), 1);
+        EXPECT_EQ(countCommands("Bridge"), 0);
         EXPECT_EQ(countCommands("Vlan100 address \"" + baseMac + "\""), 1);
+    }
+
+    /* A base MAC change on a VLAN without an override must not disturb another
+     * VLAN's overridden SVI: only the changed VLAN interface is cycled and the
+     * shared Bridge is not touched (buildimage #332) */
+    TEST_F(VlanMgrMtuTest, BaseMacChangeCyclesOnlyItsOwnVlan)
+    {
+        const string firstMac = "02:00:00:00:00:10";
+        const string secondMac = "02:00:00:00:00:12";
+        const string set = "/sbin/ip link set Vlan100 ";
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set("Vlan200", {{"mac_addr", "02:00:00:00:00:11"}});
+        setVlanKey("Vlan200", {{"vlanid", "200"}, {"mac", "02:00:00:00:00:20"}});
+        setVlan({{"vlanid", "100"}});
+
+        /* Add, change and remove the VLAN.mac of the VLAN without an override */
+        const vector<pair<vector<FieldValueTuple>, string>> updates{
+            {{{"vlanid", "100"}, {"mac", firstMac}}, firstMac},
+            {{{"vlanid", "100"}, {"mac", secondMac}}, secondMac},
+            {{{"vlanid", "100"}}, gMacAddress.to_string()},
+        };
+        for (const auto &update : updates)
+        {
+            mockCallArgs.clear();
+            setVlan(update.first);
+            EXPECT_EQ(mockCallArgs, vector<string>({
+                SET_MTU_CMD + "9100",
+                set + "down",
+                set + "address \"" + update.second + "\"",
+                set + "up",
+            }));
+        }
+
+        /* An admin down VLAN interface stays down */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", firstMac}, {"admin_status", "down"}});
+        EXPECT_EQ(countCommands(set + "address \"" + firstMac + "\""), 1);
+        EXPECT_EQ(countCommands(set + "up"), 0);
+        EXPECT_EQ(countCommands("Bridge"), 0);
+        EXPECT_EQ(countCommands("Vlan200"), 0);
     }
 
     TEST_F(VlanMgrMtuTest, WarmReplayKeepsHostMacOnNextMtuUpdate)

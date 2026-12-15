@@ -195,7 +195,7 @@ bool IntfMgr::setIntfMac(const string &alias, const string &mac_str)
     return ret == 0;
 }
 
-bool IntfMgr::restoreVlanBaseMac(const string &alias)
+bool IntfMgr::restoreVlanBaseMac(const string &alias, bool cycle)
 {
     string configuredMac;
     MacAddress baseMac = gMacAddress;
@@ -217,7 +217,22 @@ bool IntfMgr::restoreVlanBaseMac(const string &alias)
     {
         return true;
     }
-    return setIntfMac(alias, mac);
+    if (!cycle)
+    {
+        return setIntfMac(alias, mac);
+    }
+
+    // The kernel only regenerates the IPv6 link-local address from the new
+    // MAC on admin up, so cycle this VLAN interface unless it is configured down.
+    string adminStatus;
+    m_cfgVlanTable.hget(alias, "admin_status", adminStatus);
+    setIntfState(alias, false);
+    const bool restored = setIntfMac(alias, mac);
+    if (adminStatus != "down")
+    {
+        setIntfState(alias, true);
+    }
+    return restored;
 }
 
 void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
@@ -1183,7 +1198,7 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                             setSagFdbEntry("del", alias, gSagMacAddress.to_string());
 
                             setIntfState(alias, false);
-                            const bool restored = restoreVlanBaseMac(alias);
+                            const bool restored = restoreVlanBaseMac(alias, false);
                             setIntfState(alias, true);
                             if (!restored)
                             {

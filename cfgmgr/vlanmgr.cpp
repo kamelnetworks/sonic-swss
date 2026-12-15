@@ -246,34 +246,29 @@ bool VlanMgr::setHostVlanMtu(int vlan_id, uint32_t mtu)
     return false;
 }
 
-bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac)
+bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
 {
     SWSS_LOG_ENTER();
 
     std::string res;
+    const std::string link_set = std::string(IP_CMD) + " link set " + VLAN_PREFIX + std::to_string(vlan_id);
 
     /*
-     * Bring down the bridge before changing MAC addresses of the bridge and the VLAN interface.
-     * This is done so that the IPv6 link-local addresses of the bridge and the VLAN interface
-     * are updated after MAC change.
-     * /sbin/ip link set Bridge down
+     * Only this VLAN interface is cycled, so that its IPv6 link-local address
+     * is regenerated from the new MAC. The shared Bridge is left alone, its
+     * address included: taking it down takes every VLAN interface down, which
+     * flaps the link-local addresses and routing sessions of the other SVIs.
      */
-    string bridge_down(IP_CMD " link set " DOT1Q_BRIDGE_NAME " down");
-    EXEC_WITH_ERROR_THROW(bridge_down, res);
+    EXEC_WITH_ERROR_THROW(link_set + " down", res);
 
-    ostringstream cmds;
-    cmds << IP_CMD " link set " VLAN_PREFIX << vlan_id << " address " << shellquote(mac) << " && ";
-    cmds << IP_CMD " link set " DOT1Q_BRIDGE_NAME " address " << shellquote(mac);
     res.clear();
-    EXEC_WITH_ERROR_THROW(cmds.str(), res);
+    EXEC_WITH_ERROR_THROW(link_set + " address " + shellquote(mac), res);
 
-    /*
-     * Start up the bridge again.
-     * /sbin/ip link set Bridge up
-     */
-    string bridge_up(IP_CMD " link set " DOT1Q_BRIDGE_NAME " up");
-    res.clear();
-    EXEC_WITH_ERROR_THROW(bridge_up, res);
+    if (admin_up)
+    {
+        res.clear();
+        EXEC_WITH_ERROR_THROW(link_set + " up", res);
+    }
 
     return true;
 }
@@ -618,11 +613,11 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 string overrideMac;
                 bool hasOverride = m_cfgVlanIntfTable.hget(key, "mac_addr", overrideMac) &&
                                    !overrideMac.empty() && overrideMac != MacAddress().to_string();
-                // Keep the live SVI and shared bridge intact while the override is active.
+                // Keep the live SVI intact while the override is active.
                 // Publish the new fallback for intfmgrd and orchagent to inherit later.
                 if (!hasOverride)
                 {
-                    setHostVlanMac(vlan_id, mac);
+                    setHostVlanMac(vlan_id, mac, admin_status != "down");
                 }
                 m_hostVlanMacs[key] = mac;
             }

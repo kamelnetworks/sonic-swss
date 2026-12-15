@@ -46,7 +46,7 @@ private:
     void setIntfIp(const std::string &alias, const std::string &opCmd, const IpPrefix &ipPrefix);
     void setIntfVrf(const std::string &alias, const std::string &vrfName);
     bool setIntfMac(const std::string &alias, const std::string &macAddr);
-    bool restoreVlanBaseMac(const std::string &alias);
+    bool restoreVlanBaseMac(const std::string &alias, bool cycle = true);
     bool setIntfMpls(const std::string &alias, const std::string &mpls);
     void setIntfState(const std::string &alias, bool isUp);
     void setSagFdbEntry(const std::string &op, const std::string &alias, const std::string &mac_str);

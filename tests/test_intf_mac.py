@@ -1,5 +1,6 @@
 from swsscommon import swsscommon
 
+import ipaddress
 import time
 import json
 
@@ -110,6 +111,9 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
     app = dvs.get_app_db()
     asic = dvs.get_asic_db()
     vlan = "Vlan332"
+    other_vlan = "Vlan333"
+    other_mac = "02:00:00:00:03:35"
+    latest_other_mac = "02:00:00:00:03:36"
     port = "Ethernet0"
     member = f"{vlan}|{port}"
     base_mac = "02:00:00:00:03:32"
@@ -129,7 +133,21 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
 
         return wait_for_result(find)[1]
 
-    def check_svi(mtu, vlan_mac, svi_mac):
+    def eui64_link_local(mac):
+        octets = bytearray.fromhex(mac.replace(":", ""))
+        octets[0] ^= 0x02
+        return ipaddress.IPv6Address(b"\xfe\x80" + bytes(6) + octets[:3] + b"\xff\xfe" + octets[3:]).compressed
+
+    def check_svi_untouched(action):
+        # The kernel drops a device's routes when it goes down. Comparing
+        # addresses alone would miss a flap that regenerates the same one.
+        route = "192.0.2.0/24"
+        assert dvs.runcmd(f"ip route add {route} dev {vlan}")[0] == 0
+        action()
+        assert route in dvs.runcmd(f"ip route show dev {vlan}")[1]
+        assert dvs.runcmd(f"ip route del {route} dev {vlan}")[0] == 0
+
+    def check_svi(mtu, vlan_mac, svi_mac, inherited=False):
         app.wait_for_field_match("VLAN_TABLE", vlan, {"mtu": str(mtu), "mac": vlan_mac})
 
         def read_rif():
@@ -149,10 +167,22 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
                          if addr["family"] == "inet6" and addr["scope"] == "link"
                          and not addr.get("tentative") and not addr.get("dadfailed")]
             matches = link["mtu"] == mtu and link["address"] == svi_mac and bool(addresses)
+            # Back on the base MAC, the link-local must have followed it.
+            if inherited:
+                matches = matches and eui64_link_local(svi_mac) in addresses
             return matches, (link["address"], addresses)
 
         _, (_, addresses) = wait_for_result(read_linux_svi)
-        return addresses[0]
+        return eui64_link_local(svi_mac) if inherited else addresses[0]
+
+    def check_other_vlan(mac):
+        app.wait_for_field_match("VLAN_TABLE", other_vlan, {"mac": mac})
+
+        def read_link():
+            rc, output = dvs.runcmd(f"ip -j link show dev {other_vlan}")
+            return not rc and json.loads(output)[0]["address"] == mac, output
+
+        wait_for_result(read_link)
 
     def check_peer_ping(address, expected_mac=None):
         peer = dvs.servers[0]
@@ -188,17 +218,32 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
         assert check_svi(9100, base_mac, override_mac) == link_local
         check_peer_ping(link_local)
 
-        config.update_entry("VLAN", vlan, {"mac": latest_base})
-        check_svi(9100, latest_base, override_mac)
+        def change_own_base():
+            config.update_entry("VLAN", vlan, {"mac": latest_base})
+            assert check_svi(9100, latest_base, override_mac) == link_local
+
+        check_svi_untouched(change_own_base)
+
+        def change_other_base():
+            for mac in (other_mac, latest_other_mac):
+                config.update_entry("VLAN", other_vlan, {"mac": mac})
+                check_other_vlan(mac)
+                assert check_svi(9100, latest_base, override_mac) == link_local
+
+        config.create_entry("VLAN", other_vlan, {"vlanid": "333"})
+        check_other_vlan(system_mac)
+        check_svi_untouched(change_other_base)
+        check_peer_ping(link_local)
+
         config.delete_field("VLAN_INTERFACE", vlan, "mac_addr")
         app.wait_for_field_match("INTF_TABLE", vlan, {"mac_addr": "00:00:00:00:00:00"})
-        check_peer_ping(check_svi(9100, latest_base, latest_base), latest_base)
+        check_peer_ping(check_svi(9100, latest_base, latest_base, inherited=True), latest_base)
 
         # A subsequent MTU change still uses the inherited base on the same RIF.
         config.update_entry("VLAN", vlan, {"mtu": "9000"})
-        check_svi(9000, latest_base, latest_base)
+        check_svi(9000, latest_base, latest_base, inherited=True)
         config.delete_field("VLAN", vlan, "mtu")
-        check_svi(9100, latest_base, latest_base)
+        check_svi(9100, latest_base, latest_base, inherited=True)
 
         # Delete the base under an active override, then re-add that same base
         # after the retained SVI has started inheriting the system MAC.
@@ -208,16 +253,17 @@ def test_vlan_mtu_preserves_distinct_svi_mac(dvs):
         check_svi(9100, system_mac, override_mac)
         config.delete_field("VLAN_INTERFACE", vlan, "mac_addr")
         app.wait_for_field_match("INTF_TABLE", vlan, {"mac_addr": "00:00:00:00:00:00"})
-        check_peer_ping(check_svi(9100, system_mac, system_mac), system_mac)
+        check_peer_ping(check_svi(9100, system_mac, system_mac, inherited=True), system_mac)
 
         config.update_entry("VLAN", vlan, {"mac": latest_base})
-        check_peer_ping(check_svi(9100, latest_base, latest_base), latest_base)
+        check_peer_ping(check_svi(9100, latest_base, latest_base, inherited=True), latest_base)
     finally:
         config.delete_entry("VLAN_INTERFACE", vlan)
         if rif_oid:
             asic.wait_for_deleted_entry(rif_table, rif_oid)
         config.delete_entry("VLAN_MEMBER", member)
         config.delete_entry("VLAN", vlan)
+        config.delete_entry("VLAN", other_vlan)
         config.update_entry("PORT", port, {"admin_status": old_admin})
         if vlan_oid:
             asic.wait_for_deleted_entry(vlan_table, vlan_oid)
