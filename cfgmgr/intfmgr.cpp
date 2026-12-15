@@ -118,7 +118,25 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
         (cmd << IP_CMD << " -6 address " << shellquote(opCmd) << " " << shellquote(ipPrefixStr) << " dev " << shellquote(alias) << metric);
     }
 
+    // A link-local address that is already on the interface is not a failure,
+    // as on a warm restart or after it was replayed. "ip" exits with 2 for any
+    // netlink error, so the message tells EEXIST from the rest.
+    const bool linkLocalAdd = !ipPrefix.isV4() && opCmd == "add" &&
+                              ipPrefix.getIp().getAddrScope() == IpAddress::AddrScope::LINK_SCOPE;
+    const auto alreadyThere = [&](int rc) {
+        if (rc != 2 || !linkLocalAdd || res.find("File exists") == string::npos)
+        {
+            return false;
+        }
+        SWSS_LOG_NOTICE("IPv6 link-local address %s is already on interface %s", ipPrefixStr.c_str(), alias.c_str());
+        return true;
+    };
+
     int ret = swss::exec(cmd.str(), res);
+    if (alreadyThere(ret))
+    {
+        return;
+    }
     if (ret)
     {
         if (!ipPrefix.isV4() && opCmd == "add")
@@ -130,6 +148,10 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
                 return;
             }
             ret = swss::exec(cmd.str(), res);
+            if (alreadyThere(ret))
+            {
+                return;
+            }
         }
 
         if (ret)

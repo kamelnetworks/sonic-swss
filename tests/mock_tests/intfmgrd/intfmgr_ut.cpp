@@ -19,11 +19,16 @@ extern swss::MacAddress gSagMacAddress;
 bool Ethernet0IPv6Set = false;
 bool FailBridgeFdbCommand = false;
 bool FailVlanMacWrite = false;
+bool LinkLocalAlreadyThere = false;
 std::string Vlan100Mac;
 
 int cb(const std::string &cmd, std::string &stdout){
     mockCallArgs.push_back(cmd);
     if (cmd == "sysctl -w net.ipv6.conf.\"Ethernet0\".disable_ipv6=0") Ethernet0IPv6Set = true;
+    else if (cmd.find("/sbin/ip -6 address \"add\"") == 0 && LinkLocalAlreadyThere) {
+        stdout = "RTNETLINK answers: File exists\n";
+        return 2;
+    }
     else if (cmd.find("/sbin/ip -6 address \"add\"") == 0) {
         return Ethernet0IPv6Set ? 0 : 2;
     }
@@ -87,6 +92,7 @@ namespace intfmgr_ut
             callback = cb;
             FailBridgeFdbCommand = false;
             FailVlanMacWrite = false;
+            LinkLocalAlreadyThere = false;
             Vlan100Mac.clear();
         }
 
@@ -619,6 +625,37 @@ namespace intfmgr_ut
         EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
         EXPECT_EQ(Vlan100Mac, systemMac);
         EXPECT_EQ(fdbCommands(), std::vector<std::string>({fdb("del", "02:00:00:00:00:12")}));
+    }
+
+    // Adding a link-local address that is already there, as on a warm restart,
+    // is fine: no error and no retry. Other failures are still retried.
+    TEST_F(IntfMgrTest, LinkLocalAddressAlreadyPresentIsNotAFailure)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        const auto count = [](const std::string &needle) {
+            return std::count_if(mockCallArgs.begin(), mockCallArgs.end(), [&](const std::string &cmd) {
+                return cmd.find(needle) != std::string::npos;
+            });
+        };
+
+        LinkLocalAlreadyThere = true;
+        mockCallArgs.clear();
+        mgr.setIntfIp("Vlan100", "add", swss::IpPrefix("fe80::1/64"));
+        EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"fe80::1/64\""), 1);
+        EXPECT_FALSE(commandWasIssued("disable_ipv6"));
+
+        // The replay of a cached link-local address on admin up is the same
+        mgr.m_intfLLAddresses["Vlan100"].insert("fe80::1/64");
+        mockCallArgs.clear();
+        mgr.replayLLIntfAddresses("Vlan100");
+        EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"fe80::1/64\""), 1);
+        EXPECT_FALSE(commandWasIssued("disable_ipv6"));
+
+        // Any other failure keeps its retry, here for a global address
+        mockCallArgs.clear();
+        mgr.setIntfIp("Vlan100", "add", swss::IpPrefix("2001:db8::1/64"));
+        EXPECT_TRUE(commandWasIssued("disable_ipv6"));
+        EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"2001:db8::1/64\""), 2);
     }
 
     TEST_F(IntfMgrTest, RestoringVlanBaseMacKeepsAdminDownSviDown)
