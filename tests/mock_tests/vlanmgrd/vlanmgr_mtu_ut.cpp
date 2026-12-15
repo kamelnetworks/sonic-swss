@@ -24,6 +24,11 @@ namespace vlanmgr_mtu_ut
     static int mock_set_mtu_rc;
     /* Exit status of "ip link set Vlan100 address ..." */
     static int mock_set_mac_rc;
+    /* Output of the read-only queries vlanmgrd makes before it cycles Vlan100 for a new MAC */
+    static string mock_link_show_out;
+    static string mock_addr_show_out;
+    static const string LINK_SHOW_CMD = "/sbin/ip -o link show dev \"Vlan100\"";
+    static const string ADDR_SHOW_CMD = "/sbin/ip -6 -o address show dev \"Vlan100\" scope link";
 
     static int cb(const string &cmd, string &stdout)
     {
@@ -32,6 +37,16 @@ namespace vlanmgr_mtu_ut
         {
             stdout = "RTNETLINK answers: Numerical result out of range";
             return mock_set_mtu_rc;
+        }
+        if (cmd == LINK_SHOW_CMD)
+        {
+            stdout = mock_link_show_out;
+            return 0;
+        }
+        if (cmd == ADDR_SHOW_CMD)
+        {
+            stdout = mock_addr_show_out;
+            return 0;
         }
         if (cmd.find("/sbin/ip link set Vlan100 address ") != string::npos)
         {
@@ -76,6 +91,8 @@ namespace vlanmgr_mtu_ut
             mockCallArgs.clear();
             mock_set_mtu_rc = 0;
             mock_set_mac_rc = 0;
+            mock_link_show_out.clear();
+            mock_addr_show_out.clear();
             callback = cb;
 
             createVlanMgr();
@@ -500,6 +517,8 @@ namespace vlanmgr_mtu_ut
             setVlan(update.first);
             EXPECT_EQ(mockCallArgs, vector<string>({
                 SET_MTU_CMD + "9100",
+                LINK_SHOW_CMD,
+                ADDR_SHOW_CMD,
                 set + "down",
                 set + "address \"" + update.second + "\"",
                 set + "up",
@@ -511,8 +530,52 @@ namespace vlanmgr_mtu_ut
         setVlan({{"vlanid", "100"}, {"mac", firstMac}, {"admin_status", "down"}});
         EXPECT_EQ(countCommands(set + "address \"" + firstMac + "\""), 1);
         EXPECT_EQ(countCommands(set + "up"), 0);
+        EXPECT_EQ(countCommands(ADDR_SHOW_CMD), 0);
+        EXPECT_EQ(countCommands("-6 address add"), 0);
         EXPECT_EQ(countCommands("Bridge"), 0);
         EXPECT_EQ(countCommands("Vlan200"), 0);
+    }
+
+    /* Going down drops the configured link-local addresses, and only vlanmgrd
+     * sees this cycle, so it puts them back after the interface is up */
+    TEST_F(VlanMgrMtuTest, ConfiguredLinkLocalRestoredAfterBaseMacChange)
+    {
+        const string oldMac = "00:11:22:33:44:55";
+        const string mac = "02:00:00:00:00:10";
+        const string set = "/sbin/ip link set Vlan100 ";
+        setVlan({{"vlanid", "100"}});
+
+        /* A configured address, the kernel's own for the old MAC, and a
+         * global one that a link scope query does not return */
+        mock_link_show_out = "7: Vlan100@Bridge: <BROADCAST,MULTICAST,UP> mtu 9100 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\"
+                             "    link/ether " + oldMac + " brd ff:ff:ff:ff:ff:ff\n";
+        mock_addr_show_out = "7: Vlan100    inet6 fe80::1/64 scope link \\       valid_lft forever preferred_lft forever\n"
+                             "7: Vlan100    inet6 fe80::211:22ff:fe33:4455/64 scope link \\       valid_lft forever preferred_lft forever\n"
+                             "7: Vlan100    inet6 fe80::2/64 scope link tentative \\       valid_lft forever preferred_lft forever\n";
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", mac}});
+        EXPECT_EQ(mockCallArgs, vector<string>({
+            SET_MTU_CMD + "9100",
+            LINK_SHOW_CMD,
+            ADDR_SHOW_CMD,
+            set + "down",
+            set + "address \"" + mac + "\"",
+            set + "up",
+            "/sbin/ip -6 address add \"fe80::1/64\" dev \"Vlan100\"",
+        }));
+
+        /* Nothing is added back to a VLAN that is configured down */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", oldMac}, {"admin_status", "down"}});
+        EXPECT_EQ(countCommands("-6 address add"), 0);
+        EXPECT_EQ(countCommands(set + "up"), 0);
+
+        /* A rejected MAC restores them too */
+        mock_set_mac_rc = 1;
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", mac}}, 1);
+        EXPECT_EQ(countCommands(set + "up"), 1);
+        EXPECT_EQ(countCommands("/sbin/ip -6 address add \"fe80::1/64\" dev \"Vlan100\""), 1);
     }
 
     /* A rejected MAC must not leave the VLAN interface down */
@@ -529,6 +592,8 @@ namespace vlanmgr_mtu_ut
         setVlan(withMac, 1);
         const vector<string> cycle{
             SET_MTU_CMD + "9100",
+            LINK_SHOW_CMD,
+            ADDR_SHOW_CMD,
             set + "down",
             set + "address \"" + mac + "\"",
             set + "up",

@@ -1,4 +1,6 @@
 #include <string.h>
+#include <arpa/inet.h>
+#include <sstream>
 #include <cstdint>
 #include "logger.h"
 #include "producerstatetable.h"
@@ -25,6 +27,69 @@ extern MacAddress gMacAddress;
 
 namespace
 {
+/*
+ * Link-local prefixes in the output of "ip -6 -o address show dev X scope
+ * link", without the one the kernel generated from the MAC "mac" (its
+ * "link/ether" text from "ip -o link show"). That one is regenerated on up;
+ * what is left was added on purpose and does not survive an admin down.
+ */
+std::vector<std::string> configuredLinkLocals(const std::string &link, const std::string &addrs)
+{
+    std::vector<std::string> prefixes;
+    unsigned int mac[6] = {};
+    bool has_mac = false;
+    auto pos = link.find(" link/ether ");
+    if (pos != std::string::npos)
+    {
+        has_mac = sscanf(link.c_str() + pos + strlen(" link/ether "), "%2x:%2x:%2x:%2x:%2x:%2x",
+                         &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) == 6;
+    }
+
+    std::istringstream lines(addrs);
+    std::string line;
+    while (std::getline(lines, line))
+    {
+        if (line.find("tentative") != std::string::npos || line.find("dadfailed") != std::string::npos)
+        {
+            continue;
+        }
+        std::istringstream tokens(line);
+        std::string token, prefix;
+        while (tokens >> token)
+        {
+            if (token == "inet6" && (tokens >> prefix))
+            {
+                break;
+            }
+            prefix.clear();
+        }
+        auto slash = prefix.find('/');
+        if (slash == std::string::npos || slash + 1 == prefix.size() ||
+            prefix.find_first_not_of("0123456789", slash + 1) != std::string::npos)
+        {
+            continue;
+        }
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, prefix.substr(0, slash).c_str(), &addr) != 1 ||
+            addr.s6_addr[0] != 0xfe || (addr.s6_addr[1] & 0xc0) != 0x80)
+        {
+            continue;
+        }
+        if (has_mac)
+        {
+            const uint8_t id[8] = {static_cast<uint8_t>(mac[0] ^ 0x02), static_cast<uint8_t>(mac[1]),
+                                   static_cast<uint8_t>(mac[2]), 0xff, 0xfe, static_cast<uint8_t>(mac[3]),
+                                   static_cast<uint8_t>(mac[4]), static_cast<uint8_t>(mac[5])};
+            if (memcmp(addr.s6_addr + 8, id, sizeof(id)) == 0)
+            {
+                continue;
+            }
+        }
+        prefixes.push_back(prefix);
+    }
+    return prefixes;
+}
+
 bool parseMtu(const std::string &mtu, uint32_t &mtu_value)
 {
     try
@@ -251,7 +316,38 @@ bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
     SWSS_LOG_ENTER();
 
     std::string res;
-    const std::string link_set = std::string(IP_CMD) + " link set " + VLAN_PREFIX + std::to_string(vlan_id);
+    const std::string dev = VLAN_PREFIX + std::to_string(vlan_id);
+    const std::string link_set = std::string(IP_CMD) + " link set " + dev;
+
+    /*
+     * Going down removes every IPv6 link-local address of the interface, the
+     * configured ones included, and nothing else puts them back. Note them
+     * first and add them again after the interface is up. Skip this for a VLAN
+     * that stays down: its addresses are gone already and come back with it.
+     */
+    std::vector<std::string> linkLocals;
+    if (admin_up)
+    {
+        std::string link, addrs;
+        swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(dev), link);
+        if (swss::exec(std::string(IP_CMD) + " -6 -o address show dev " + shellquote(dev) + " scope link", addrs) == 0)
+        {
+            linkLocals = configuredLinkLocals(link, addrs);
+        }
+    }
+
+    auto bringUp = [&]() {
+        std::string out;
+        EXEC_WITH_ERROR_THROW(link_set + " up", out);
+        for (const auto &prefix : linkLocals)
+        {
+            out.clear();
+            if (swss::exec(std::string(IP_CMD) + " -6 address add " + shellquote(prefix) + " dev " + shellquote(dev), out) != 0)
+            {
+                SWSS_LOG_WARN("Failed to restore %s on %s: %s", prefix.c_str(), dev.c_str(), out.c_str());
+            }
+        }
+    };
 
     /*
      * Only this VLAN interface is cycled, so that its IPv6 link-local address
@@ -269,17 +365,23 @@ bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
     catch (const std::runtime_error &)
     {
         // Don't leave the SVI down behind a rejected address.
-        if (admin_up && swss::exec(link_set + " up", res) != 0)
+        if (admin_up)
         {
-            SWSS_LOG_ERROR("Failed to bring %s%d back up", VLAN_PREFIX, vlan_id);
+            try
+            {
+                bringUp();
+            }
+            catch (const std::runtime_error &)
+            {
+                SWSS_LOG_ERROR("Failed to bring %s back up", dev.c_str());
+            }
         }
         throw;
     }
 
     if (admin_up)
     {
-        res.clear();
-        EXEC_WITH_ERROR_THROW(link_set + " up", res);
+        bringUp();
     }
 
     return true;
