@@ -262,7 +262,19 @@ bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
     EXEC_WITH_ERROR_THROW(link_set + " down", res);
 
     res.clear();
-    EXEC_WITH_ERROR_THROW(link_set + " address " + shellquote(mac), res);
+    try
+    {
+        EXEC_WITH_ERROR_THROW(link_set + " address " + shellquote(mac), res);
+    }
+    catch (const std::runtime_error &)
+    {
+        // Don't leave the SVI down behind a rejected address.
+        if (admin_up && swss::exec(link_set + " up", res) != 0)
+        {
+            SWSS_LOG_ERROR("Failed to bring %s%d back up", VLAN_PREFIX, vlan_id);
+        }
+        throw;
+    }
 
     if (admin_up)
     {

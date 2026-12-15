@@ -22,6 +22,8 @@ namespace vlanmgr_mtu_ut
 
     /* Exit status of "ip link set Vlan100 mtu ..." (the kernel refuses an mtu above the Bridge's) */
     static int mock_set_mtu_rc;
+    /* Exit status of "ip link set Vlan100 address ..." */
+    static int mock_set_mac_rc;
 
     static int cb(const string &cmd, string &stdout)
     {
@@ -30,6 +32,10 @@ namespace vlanmgr_mtu_ut
         {
             stdout = "RTNETLINK answers: Numerical result out of range";
             return mock_set_mtu_rc;
+        }
+        if (cmd.find("/sbin/ip link set Vlan100 address ") != string::npos)
+        {
+            return mock_set_mac_rc;
         }
         return 0;
     }
@@ -69,6 +75,7 @@ namespace vlanmgr_mtu_ut
             gMacAddress = MacAddress("00:11:22:33:44:55");
             mockCallArgs.clear();
             mock_set_mtu_rc = 0;
+            mock_set_mac_rc = 0;
             callback = cb;
 
             createVlanMgr();
@@ -506,6 +513,25 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(countCommands(set + "up"), 0);
         EXPECT_EQ(countCommands("Bridge"), 0);
         EXPECT_EQ(countCommands("Vlan200"), 0);
+    }
+
+    /* A rejected MAC must not leave the VLAN interface down */
+    TEST_F(VlanMgrMtuTest, BaseMacFailureBringsVlanBackUp)
+    {
+        const string mac = "02:00:00:00:00:10";
+        const string set = "/sbin/ip link set Vlan100 ";
+        const vector<FieldValueTuple> withMac{{"vlanid", "100"}, {"mac", mac}};
+        setVlan({{"vlanid", "100"}});
+
+        mockCallArgs.clear();
+        mock_set_mac_rc = 1;
+        EXPECT_THROW(setVlan(withMac), std::runtime_error);
+        EXPECT_EQ(mockCallArgs, vector<string>({
+            SET_MTU_CMD + "9100",
+            set + "down",
+            set + "address \"" + mac + "\"",
+            set + "up",
+        }));
     }
 
     TEST_F(VlanMgrMtuTest, WarmReplayKeepsHostMacOnNextMtuUpdate)

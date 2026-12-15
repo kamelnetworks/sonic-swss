@@ -1,4 +1,5 @@
 #include <string.h>
+#include <algorithm>
 #include "logger.h"
 #include "dbconnector.h"
 #include "producerstatetable.h"
@@ -195,6 +196,32 @@ bool IntfMgr::setIntfMac(const string &alias, const string &mac_str)
     return ret == 0;
 }
 
+bool IntfMgr::hasLinkMac(const string &alias, const string &mac_str)
+{
+    string mac = mac_str;
+    std::transform(mac.begin(), mac.end(), mac.begin(), ::tolower);
+    string link;
+    return swss::exec(IP_CMD " -o link show dev " + shellquote(alias), link) == 0 &&
+           link.find(" link/ether " + mac + " ") != string::npos;
+}
+
+// The kernel only regenerates the IPv6 link-local address from a new MAC on
+// admin up, so cycle this VLAN interface unless it is configured down.
+bool IntfMgr::cycleVlanMac(const string &alias, const string &mac_str)
+{
+    string adminStatus;
+    m_cfgVlanTable.hget(alias, "admin_status", adminStatus);
+    setIntfState(alias, false);
+    const bool written = setIntfMac(alias, mac_str);
+    if (adminStatus != "down")
+    {
+        setIntfState(alias, true);
+        // Going down also dropped the configured link-local addresses.
+        replayLLIntfAddresses(alias);
+    }
+    return written;
+}
+
 bool IntfMgr::restoreVlanBaseMac(const string &alias, bool cycle)
 {
     string configuredMac;
@@ -211,28 +238,11 @@ bool IntfMgr::restoreVlanBaseMac(const string &alias, bool cycle)
     // The host may still carry an old override on warm replay. Check the
     // live netdev so replay and unrelated SVI updates can skip a matching MAC.
     const string mac = baseMac.to_string();
-    string link;
-    if (swss::exec(IP_CMD " -o link show dev " + shellquote(alias), link) == 0 &&
-        link.find(" link/ether " + mac + " ") != string::npos)
+    if (hasLinkMac(alias, mac))
     {
         return true;
     }
-    if (!cycle)
-    {
-        return setIntfMac(alias, mac);
-    }
-
-    // The kernel only regenerates the IPv6 link-local address from the new
-    // MAC on admin up, so cycle this VLAN interface unless it is configured down.
-    string adminStatus;
-    m_cfgVlanTable.hget(alias, "admin_status", adminStatus);
-    setIntfState(alias, false);
-    const bool restored = setIntfMac(alias, mac);
-    if (adminStatus != "down")
-    {
-        setIntfState(alias, true);
-    }
-    return restored;
+    return cycle ? cycleVlanMac(alias, mac) : setIntfMac(alias, mac);
 }
 
 void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
@@ -1164,7 +1174,15 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
         /*Set the mac of interface*/
         if (!mac.empty())
         {
-            setIntfMac(alias, mac);
+            if (!is_vlan)
+            {
+                setIntfMac(alias, mac);
+            }
+            // Unrelated SVI updates repeat the override; only a new MAC cycles.
+            else if (!hasLinkMac(alias, mac))
+            {
+                cycleVlanMac(alias, mac);
+            }
         }
         else
         {

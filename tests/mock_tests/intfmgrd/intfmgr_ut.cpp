@@ -515,6 +515,51 @@ namespace intfmgr_ut
         EXPECT_FALSE(commandWasIssued("Vlan100 address"));
     }
 
+    TEST_F(IntfMgrTest, SettingVlanOverrideCyclesSviOnlyForANewMac)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mgr.m_stateVlanTable.set("Vlan100", {{"state", "ok"}});
+        mgr.m_intfLLAddresses["Vlan100"].insert("fe80::1234/64");
+        const std::vector<std::string> keys{"Vlan100"};
+        const auto issuedAt = [](const std::string &needle) {
+            return std::find_if(mockCallArgs.begin(), mockCallArgs.end(), [&](const std::string &cmd) {
+                return cmd.find(needle) != std::string::npos;
+            }) - mockCallArgs.begin();
+        };
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:AA"}}, SET_COMMAND));
+        const auto down = issuedAt("\"Vlan100\" down");
+        const auto write = issuedAt("Vlan100 address 02:00:00:00:00:AA");
+        const auto up = issuedAt("\"Vlan100\" up");
+        const auto replay = issuedAt("fe80::1234/64");
+        EXPECT_LT(down, write);
+        EXPECT_LT(write, up);
+        EXPECT_LT(up, replay);
+        EXPECT_LT(replay, static_cast<std::ptrdiff_t>(mockCallArgs.size()));
+
+        // The kernel reports the MAC in lower case. Repeating it leaves the SVI alone.
+        Vlan100Mac = "02:00:00:00:00:aa";
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:AA"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" down"));
+        EXPECT_FALSE(commandWasIssued("Vlan100 address"));
+
+        // A rejected address still brings the SVI back up.
+        FailVlanMacWrite = true;
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:bb"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued("\"Vlan100\" up"));
+
+        // An admin down SVI gets the MAC but stays down.
+        FailVlanMacWrite = false;
+        mgr.m_cfgVlanTable.set("Vlan100", {{"admin_status", "down"}});
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:cc"}}, SET_COMMAND));
+        EXPECT_EQ(Vlan100Mac, "02:00:00:00:00:cc");
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" up"));
+    }
+
     TEST_F(IntfMgrTest, RestoringVlanBaseMacKeepsAdminDownSviDown)
     {
         swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
