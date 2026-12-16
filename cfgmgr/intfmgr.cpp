@@ -120,17 +120,24 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
 
     // A link-local address that is already on the interface is not a failure,
     // as on a warm restart or after it was replayed. "ip" exits with 2 for any
-    // netlink error, so the message tells EEXIST from the rest.
+    // netlink error, so the message tells EEXIST from the rest. It goes to
+    // stderr, which exec() only returns when redirected. The text is the
+    // kernel's own for IPv6, or strerror() when the kernel gives none.
     const bool linkLocalAdd = !ipPrefix.isV4() && opCmd == "add" &&
                               ipPrefix.getIp().getAddrScope() == IpAddress::AddrScope::LINK_SCOPE;
     const auto alreadyThere = [&](int rc) {
-        if (rc != 2 || !linkLocalAdd || res.find("File exists") == string::npos)
+        if (rc != 2 || !linkLocalAdd ||
+            (res.find("address already assigned") == string::npos && res.find("File exists") == string::npos))
         {
             return false;
         }
         SWSS_LOG_NOTICE("IPv6 link-local address %s is already on interface %s", ipPrefixStr.c_str(), alias.c_str());
         return true;
     };
+    if (linkLocalAdd)
+    {
+        cmd << " 2>&1";
+    }
 
     int ret = swss::exec(cmd.str(), res);
     if (alreadyThere(ret))
