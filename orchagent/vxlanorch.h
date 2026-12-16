@@ -130,9 +130,11 @@ typedef struct tunnel_refcnts_s
 
 typedef struct tunnel_map_entry_s
 {
-   sai_object_id_t map_entry_id;
-   uint32_t        vlan_id;
-   uint32_t        vni_id;
+   sai_object_id_t map_entry_id = SAI_NULL_OBJECT_ID;
+   sai_object_id_t encap_entry_id = SAI_NULL_OBJECT_ID;
+   uint32_t        vlan_id = 0;
+   uint32_t        vni_id = 0;
+   bool            installed = false;
 } tunnel_map_entry_t;
 
 typedef std::map<uint32_t, std::pair<sai_object_id_t, sai_object_id_t>> TunnelMapEntries;
@@ -424,9 +426,11 @@ public:
         return vxlan_tunnel_map_table_.find(name) != std::end(vxlan_tunnel_map_table_);
     }
 
-    bool isVniVlanMapExists(uint32_t vni_id, std::string& vniVlanMapName, sai_object_id_t *tnl_map_entry_id, uint32_t *vlan_id);
+    bool isVniVlanMapExists(uint32_t vni_id, std::string& vniVlanMapName, sai_object_id_t *tnl_map_entry_id,
+                           uint32_t *vlan_id, bool includePending = false);
 
-    void updateTnlMapId(std::string vniVlanMapName, sai_object_id_t tunnel_map_id);
+    bool removeVlanMapEntries(const std::string& name);
+    bool restoreVlanMapEntries(const std::string& name, VxlanTunnel& tunnel);
 private:
     virtual bool addOperation(const Request& request);
     virtual bool delOperation(const Request& request);
