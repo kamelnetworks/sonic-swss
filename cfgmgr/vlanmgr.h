@@ -21,10 +21,13 @@ public:
 private:
     ProducerStateTable m_appVlanTableProducer, m_appVlanMemberTableProducer;
     ProducerStateTable m_appFdbTableProducer, m_appPortTableProducer;
-    Table m_cfgVlanTable, m_cfgVlanMemberTable, m_cfgLagMemberTable;
+    Table m_cfgVlanTable, m_cfgVlanMemberTable, m_cfgLagMemberTable, m_cfgVlanIntfTable;
+    Table m_appVlanTable;
     Table m_statePortTable, m_stateLagTable;
     Table m_stateVlanTable, m_stateVlanMemberTable;
     std::set<std::string> m_vlans;
+    // Applied base MAC per VLAN, independent of the interface override.
+    std::map<std::string, std::string> m_hostVlanMacs;
     std::set<std::string> m_vlanReplay;
     std::set<std::string> m_vlanMemberReplay;
     /* Saved VLANs with an over-limit mtu, recovered once at startup/replay */
@@ -43,7 +46,8 @@ private:
     bool removeHostVlan(int vlan_id);
     bool setHostVlanAdminState(int vlan_id, const std::string &admin_status);
     bool setHostVlanMtu(int vlan_id, uint32_t mtu);
-    bool setHostVlanMac(int vlan_id, const std::string &mac);
+    bool setHostVlanMac(int vlan_id, const std::string &mac, bool admin_up);
+    void setHostVlanFdb(int vlan_id, const std::string &op, const std::string &mac);
     bool addHostVlanMember(int vlan_id, const std::string &port_alias, const std::string& tagging_mode);
     bool removeHostVlanMember(int vlan_id, const std::string &port_alias);
     bool isMemberStateOk(const std::string &alias);

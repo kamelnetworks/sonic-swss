@@ -1,4 +1,5 @@
 #include <string.h>
+#include <algorithm>
 #include "logger.h"
 #include "dbconnector.h"
 #include "producerstatetable.h"
@@ -34,6 +35,7 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         Orch(cfgDb, tableNames),
         m_cfgIntfTable(cfgDb, CFG_INTF_TABLE_NAME),
         m_cfgVlanIntfTable(cfgDb, CFG_VLAN_INTF_TABLE_NAME),
+        m_cfgVlanTable(cfgDb, CFG_VLAN_TABLE_NAME),
         m_cfgLagIntfTable(cfgDb, CFG_LAG_INTF_TABLE_NAME),
         m_cfgLoopbackIntfTable(cfgDb, CFG_LOOPBACK_INTERFACE_TABLE_NAME),
         m_cfgSagTable(cfgDb, CFG_SAG_TABLE_NAME),
@@ -116,7 +118,32 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
         (cmd << IP_CMD << " -6 address " << shellquote(opCmd) << " " << shellquote(ipPrefixStr) << " dev " << shellquote(alias) << metric);
     }
 
+    // A link-local address that is already on the interface is not a failure,
+    // as on a warm restart or after it was replayed. "ip" exits with 2 for any
+    // netlink error, so the message tells EEXIST from the rest. It goes to
+    // stderr, which exec() only returns when redirected. The text is the
+    // kernel's own for IPv6, or strerror() when the kernel gives none.
+    const bool linkLocalAdd = !ipPrefix.isV4() && opCmd == "add" &&
+                              ipPrefix.getIp().getAddrScope() == IpAddress::AddrScope::LINK_SCOPE;
+    const auto alreadyThere = [&](int rc) {
+        if (rc != 2 || !linkLocalAdd ||
+            (res.find("address already assigned") == string::npos && res.find("File exists") == string::npos))
+        {
+            return false;
+        }
+        SWSS_LOG_NOTICE("IPv6 link-local address %s is already on interface %s", ipPrefixStr.c_str(), alias.c_str());
+        return true;
+    };
+    if (linkLocalAdd)
+    {
+        cmd << " 2>&1";
+    }
+
     int ret = swss::exec(cmd.str(), res);
+    if (alreadyThere(ret))
+    {
+        return;
+    }
     if (ret)
     {
         if (!ipPrefix.isV4() && opCmd == "add")
@@ -128,6 +155,10 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
                 return;
             }
             ret = swss::exec(cmd.str(), res);
+            if (alreadyThere(ret))
+            {
+                return;
+            }
         }
 
         if (ret)
@@ -179,7 +210,7 @@ void IntfMgr::setSagFdbEntry(const string &op, const string &alias, const string
     }
 }
 
-void IntfMgr::setIntfMac(const string &alias, const string &mac_str)
+bool IntfMgr::setIntfMac(const string &alias, const string &mac_str)
 {
     stringstream cmd;
     string res;
@@ -191,6 +222,118 @@ void IntfMgr::setIntfMac(const string &alias, const string &mac_str)
     {
         SWSS_LOG_ERROR("Command '%s' failed with rc %d", cmd.str().c_str(), ret);
     }
+    return ret == 0;
+}
+
+bool IntfMgr::hasLinkMac(const string &alias, const string &mac_str)
+{
+    string mac = mac_str;
+    std::transform(mac.begin(), mac.end(), mac.begin(), ::tolower);
+    string link;
+    return swss::exec(IP_CMD " -o link show dev " + shellquote(alias), link) == 0 &&
+           link.find(" link/ether " + mac + " ") != string::npos;
+}
+
+// The MAC of the netdev, in lower case, or empty when it can't be read.
+string IntfMgr::getLinkMac(const string &alias)
+{
+    string link;
+    if (swss::exec(IP_CMD " -o link show dev " + shellquote(alias), link) != 0)
+    {
+        return "";
+    }
+    const string tag = " link/ether ";
+    auto pos = link.find(tag);
+    if (pos == string::npos)
+    {
+        return "";
+    }
+    string mac = link.substr(pos + tag.size(), 17);
+    std::transform(mac.begin(), mac.end(), mac.begin(), ::tolower);
+    if (mac.size() != 17)
+    {
+        return "";
+    }
+    for (size_t i = 0; i < mac.size(); i++)
+    {
+        const bool colon = (i % 3) == 2;
+        if (colon ? mac[i] != ':' : !isxdigit(static_cast<unsigned char>(mac[i])))
+        {
+            return "";
+        }
+    }
+    return mac;
+}
+
+// A MAC that differs from the Bridge's own is not a local address of the
+// Linux bridge unless it has a local entry for the VLAN, as the system MAC has.
+// Without it the bridge floods frames for the SVI out of the member ports in
+// software. Move the entry along with the MAC. The system MAC is skipped.
+void IntfMgr::syncVlanFdb(const string &alias, const string &oldMac, const string &newMac)
+{
+    string newLower = newMac;
+    std::transform(newLower.begin(), newLower.end(), newLower.begin(), ::tolower);
+    setSagFdbEntry("replace", alias, newLower);
+    if (!oldMac.empty() && oldMac != newLower)
+    {
+        setSagFdbEntry("del", alias, oldMac);
+    }
+}
+
+// The kernel only regenerates the IPv6 link-local address from a new MAC on
+// admin up, so cycle this VLAN interface unless it is configured down.
+bool IntfMgr::cycleVlanMac(const string &alias, const string &mac_str)
+{
+    string adminStatus;
+    m_cfgVlanTable.hget(alias, "admin_status", adminStatus);
+    const string oldMac = getLinkMac(alias);
+    setIntfState(alias, false);
+    const bool written = setIntfMac(alias, mac_str);
+    if (written)
+    {
+        syncVlanFdb(alias, oldMac, mac_str);
+    }
+    if (adminStatus != "down")
+    {
+        setIntfState(alias, true);
+        // Going down also dropped the configured link-local addresses.
+        replayLLIntfAddresses(alias);
+    }
+    return written;
+}
+
+bool IntfMgr::restoreVlanBaseMac(const string &alias, bool cycle)
+{
+    string configuredMac;
+    MacAddress baseMac = gMacAddress;
+    if (m_cfgVlanTable.hget(alias, "mac", configuredMac) && !configuredMac.empty())
+    {
+        MacAddress mac(configuredMac);
+        if (mac)
+        {
+            baseMac = mac;
+        }
+    }
+
+    // The host may still carry an old override on warm replay. Check the
+    // live netdev so replay and unrelated SVI updates can skip a matching MAC.
+    const string mac = baseMac.to_string();
+    if (hasLinkMac(alias, mac))
+    {
+        syncVlanFdb(alias, "", mac);
+        return true;
+    }
+    if (cycle)
+    {
+        return cycleVlanMac(alias, mac);
+    }
+    // The caller took the entry of the MAC it replaces out of the bridge.
+    const bool written = setIntfMac(alias, mac);
+    if (written)
+    {
+        syncVlanFdb(alias, "", mac);
+    }
+    return written;
 }
 
 void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
@@ -868,6 +1011,13 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
         }
     }
     bool is_lo = !alias.compare(0, strlen(LOOPBACK_PREFIX), LOOPBACK_PREFIX);
+    const bool is_vlan = alias.compare(0, strlen(VLAN_PREFIX), VLAN_PREFIX) == 0;
+    const string noOverride = MacAddress().to_string();
+    if (is_vlan)
+    {
+        // An explicitly cleared override follows the same path as an absent field.
+        data.erase(std::remove(data.begin(), data.end(), FieldValueTuple("mac_addr", noOverride)), data.end());
+    }
     string mac = "";
     string vrf_name = "";
     string mtu = "";
@@ -1115,17 +1265,30 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
         /*Set the mac of interface*/
         if (!mac.empty())
         {
-            setIntfMac(alias, mac);
+            if (!is_vlan)
+            {
+                setIntfMac(alias, mac);
+            }
+            // Unrelated SVI updates repeat the override; only a new MAC cycles.
+            else if (!hasLinkMac(alias, mac))
+            {
+                cycleVlanMac(alias, mac);
+            }
+            else
+            {
+                // Make sure the bridge still has its local entry for it.
+                syncVlanFdb(alias, "", mac);
+            }
         }
         else
         {
             if (!sag.empty())
             {
                 // only VLAN interface can set static anycast gateway
-                if (!alias.compare(0, strlen(VLAN_PREFIX), VLAN_PREFIX))
+                if (is_vlan)
                 {
                     string gwmac = "";
-                    if (m_cfgSagTable.hget("GLOBAL", "gateway_mac", gwmac))
+                    if (sag == "false" || m_cfgSagTable.hget("GLOBAL", "gateway_mac", gwmac))
                     {
                         // before change interface MAC, set interface down and up to regenerate IPv6 LL by MAC
                         if (sag == "true")
@@ -1149,10 +1312,14 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                             setSagFdbEntry("del", alias, gSagMacAddress.to_string());
 
                             setIntfState(alias, false);
-                            setIntfMac(alias, gMacAddress.to_string());
+                            const bool restored = restoreVlanBaseMac(alias, false);
                             setIntfState(alias, true);
+                            if (!restored)
+                            {
+                                return false;
+                            }
 
-                            FieldValueTuple fvTuple("mac_addr", MacAddress().to_string());
+                            FieldValueTuple fvTuple("mac_addr", noOverride);
                             data.push_back(fvTuple);
                         } else {
                             SWSS_LOG_ERROR("invalid SAG config \"%s\", it should be \"true\" or \"false\"", sag.c_str());
@@ -1162,7 +1329,12 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
             }
             else
             {
-                FieldValueTuple fvTuple("mac_addr", MacAddress().to_string());
+                if (is_vlan && !restoreVlanBaseMac(alias))
+                {
+                    return false;
+                }
+                // Zero keeps the RIF inheriting the base rather than pinning a MAC override.
+                FieldValueTuple fvTuple("mac_addr", noOverride);
                 data.push_back(fvTuple);
             }
         }
@@ -1399,7 +1571,7 @@ void IntfMgr::doTask(Consumer &consumer)
         else
         {
             vector<string> keys = tokenize(kfvKey(t), config_db_key_delimiter);
-            const vector<FieldValueTuple>& data = kfvFieldsValues(t);
+            auto &data = kfvFieldsValues(t);
             string op = kfvOp(t);
 
             if (keys.size() == 1)
@@ -1420,6 +1592,16 @@ void IntfMgr::doTask(Consumer &consumer)
                     doSagTask(keys, data, op);
                     it = consumer.m_toSync.erase(it);
                     continue;
+                }
+
+                if (table_name == CFG_VLAN_INTF_TABLE_NAME && op == SET_COMMAND)
+                {
+                    // A merged retry can still contain a field removed from CONFIG_DB.
+                    vector<FieldValueTuple> desired;
+                    if (m_cfgVlanIntfTable.get(keys[0], desired))
+                    {
+                        data = std::move(desired);
+                    }
                 }
 
                 if (!doIntfGeneralTask(keys, data, op))

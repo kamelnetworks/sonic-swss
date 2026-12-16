@@ -6671,11 +6671,12 @@ void PortsOrch::doVlanTask(Consumer &consumer)
                 if (mac)
                 {
                     vl.m_mac = mac;
-                    m_portList[vlan_alias] = vl;
-                    if (vl.m_rif_id)
+                    if (vl.m_rif_id && !gIntfsOrch->setRouterIntfsMac(vl))
                     {
-                        gIntfsOrch->setRouterIntfsMac(vl);
+                        it++;
+                        continue;
                     }
+                    m_portList[vlan_alias] = vl;
                 }
                 if (!hostif_name.empty())
                 {

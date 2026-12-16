@@ -4,9 +4,10 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "../mock_table.h"
-#include "warm_restart.h"
 #include "macaddress.h"
+#include <algorithm>
 #define private public
+#include "warm_restart.h"
 #include "intfmgr.h"
 #undef private
 
@@ -17,10 +18,19 @@ extern swss::MacAddress gSagMacAddress;
 
 bool Ethernet0IPv6Set = false;
 bool FailBridgeFdbCommand = false;
+bool FailVlanMacWrite = false;
+/* What "ip -6 address add" prints for an address that is already there */
+std::string AddressExistsError;
+std::string Vlan100Mac;
 
 int cb(const std::string &cmd, std::string &stdout){
     mockCallArgs.push_back(cmd);
     if (cmd == "sysctl -w net.ipv6.conf.\"Ethernet0\".disable_ipv6=0") Ethernet0IPv6Set = true;
+    else if (cmd.find("/sbin/ip -6 address \"add\"") == 0 && !AddressExistsError.empty()) {
+        // It is printed on stderr, so exec() only sees it when redirected
+        stdout = cmd.find(" 2>&1") != std::string::npos ? AddressExistsError : "";
+        return 2;
+    }
     else if (cmd.find("/sbin/ip -6 address \"add\"") == 0) {
         return Ethernet0IPv6Set ? 0 : 2;
     }
@@ -33,6 +43,18 @@ int cb(const std::string &cmd, std::string &stdout){
     }
     else if (cmd.find("bridge fdb") == 0) {
         return FailBridgeFdbCommand ? 1 : 0;
+    }
+    else if (cmd == "/sbin/ip -o link show dev \"Vlan100\"") {
+        stdout = "100: Vlan100: link/ether " + Vlan100Mac + " brd ff:ff:ff:ff:ff:ff\n";
+        return 0;
+    }
+    else if (cmd.find("/sbin/ip link set Vlan100 address ") == 0) {
+        if (FailVlanMacWrite)
+        {
+            return 1;
+        }
+        Vlan100Mac = cmd.substr(cmd.rfind(' ') + 1);
+        return 0;
     }
     else {
         return 0;
@@ -71,6 +93,14 @@ namespace intfmgr_ut
             mockCallArgs.clear();
             callback = cb;
             FailBridgeFdbCommand = false;
+            FailVlanMacWrite = false;
+            AddressExistsError.clear();
+            Vlan100Mac.clear();
+        }
+
+        void TearDown() override
+        {
+            swss::WarmStart::getInstance().m_enabled = false;
         }
     };
 
@@ -426,6 +456,259 @@ namespace intfmgr_ut
         EXPECT_FALSE(appSagTable.get("GLOBAL", values));
 
         intfmgr.doSagTask(keys, {}, "UNKNOWN");
+    }
+
+    TEST_F(IntfMgrTest, VlanOverrideRemovalUsesLatestBaseAndRetriesLinuxFailure)
+    {
+        const std::string vlan = "Vlan100";
+        const std::string overrideMac = "02:00:00:00:00:10";
+        const std::string latestBase = "02:00:00:00:00:12";
+        const auto zero = swss::MacAddress().to_string();
+        class IntfMgrWithExecutor : public swss::IntfMgr
+        {
+        public:
+            using IntfMgr::IntfMgr;
+            using Orch::getExecutor;
+        };
+        IntfMgrWithExecutor mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        swss::Table app(m_app_db.get(), APP_INTF_TABLE_NAME);
+        auto *consumer = dynamic_cast<Consumer *>(mgr.getExecutor(CFG_VLAN_INTF_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        mgr.m_stateVlanTable.set(vlan, {{"state", "ok"}});
+        mgr.m_cfgVlanTable.set(vlan, {{"mac", "02:00:00:00:00:11"}});
+        const std::vector<swss::FieldValueTuple> overrideRow{{"ipv6_use_link_local_only", "enable"},
+                                                           {"mac_addr", overrideMac}};
+        mgr.m_cfgVlanIntfTable.set(vlan, overrideRow);
+        ASSERT_EQ(mgr.addExistingData(&mgr.m_cfgVlanIntfTable), 1);
+        mgr.doTask();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(Vlan100Mac, overrideMac);
+
+        mgr.m_cfgVlanTable.hset(vlan, "mac", latestBase);
+        // Keep the SVI row. Leave the old field in the queued SET to model a merged retry.
+        consumer->addToSync({{vlan, SET_COMMAND, overrideRow}});
+        mgr.m_cfgVlanIntfTable.hdel(vlan, "mac_addr");
+        ASSERT_EQ(mgr.addExistingData(&mgr.m_cfgVlanIntfTable), 1);
+        FailVlanMacWrite = true;
+        mgr.doTask();
+        EXPECT_EQ(consumer->m_toSync.size(), 1);
+        std::string mac;
+        ASSERT_TRUE(app.hget(vlan, "mac_addr", mac));
+        EXPECT_EQ(mac, overrideMac);
+        EXPECT_EQ(Vlan100Mac, overrideMac);
+
+        FailVlanMacWrite = false;
+        mockCallArgs.clear();
+        mgr.doTask();
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(Vlan100Mac, latestBase);
+        // Only this SVI is cycled, so that its link-local follows the new MAC.
+        const auto issuedAt = [](const std::string &cmd) {
+            return std::find(mockCallArgs.begin(), mockCallArgs.end(), cmd) - mockCallArgs.begin();
+        };
+        const auto down = issuedAt("/sbin/ip link set \"Vlan100\" down");
+        const auto write = issuedAt("/sbin/ip link set Vlan100 address " + latestBase);
+        const auto up = issuedAt("/sbin/ip link set \"Vlan100\" up");
+        EXPECT_LT(down, write);
+        EXPECT_LT(write, up);
+        EXPECT_LT(up, static_cast<std::ptrdiff_t>(mockCallArgs.size()));
+        EXPECT_FALSE(commandWasIssued("link set Bridge"));
+        // The bridge's local entry goes from the override to the base.
+        EXPECT_LT(write, issuedAt("bridge fdb replace " + latestBase + " dev Bridge vlan 100 permanent"));
+        EXPECT_NE(issuedAt("bridge fdb del " + overrideMac + " dev Bridge vlan 100 permanent"),
+                  static_cast<std::ptrdiff_t>(mockCallArgs.size()));
+        ASSERT_TRUE(app.hget(vlan, "mac_addr", mac));
+        EXPECT_EQ(mac, zero);
+
+        // A replay of this row can leave the reconciled netdev alone.
+        mockCallArgs.clear();
+        ASSERT_EQ(mgr.addExistingData(&mgr.m_cfgVlanIntfTable), 1);
+        mgr.doTask();
+        EXPECT_FALSE(commandWasIssued("Vlan100 address"));
+    }
+
+    TEST_F(IntfMgrTest, SettingVlanOverrideCyclesSviOnlyForANewMac)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mgr.m_stateVlanTable.set("Vlan100", {{"state", "ok"}});
+        mgr.m_intfLLAddresses["Vlan100"].insert("fe80::1234/64");
+        const std::vector<std::string> keys{"Vlan100"};
+        const auto issuedAt = [](const std::string &needle) {
+            return std::find_if(mockCallArgs.begin(), mockCallArgs.end(), [&](const std::string &cmd) {
+                return cmd.find(needle) != std::string::npos;
+            }) - mockCallArgs.begin();
+        };
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:AA"}}, SET_COMMAND));
+        const auto down = issuedAt("\"Vlan100\" down");
+        const auto write = issuedAt("Vlan100 address 02:00:00:00:00:AA");
+        const auto up = issuedAt("\"Vlan100\" up");
+        const auto replay = issuedAt("fe80::1234/64");
+        EXPECT_LT(down, write);
+        EXPECT_LT(write, up);
+        EXPECT_LT(up, replay);
+        EXPECT_LT(replay, static_cast<std::ptrdiff_t>(mockCallArgs.size()));
+
+        // The kernel reports the MAC in lower case. Repeating it leaves the SVI alone.
+        Vlan100Mac = "02:00:00:00:00:aa";
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:AA"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" down"));
+        EXPECT_FALSE(commandWasIssued("Vlan100 address"));
+
+        // A rejected address still brings the SVI back up.
+        FailVlanMacWrite = true;
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:bb"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued("\"Vlan100\" up"));
+
+        // An admin down SVI gets the MAC but stays down.
+        FailVlanMacWrite = false;
+        mgr.m_cfgVlanTable.set("Vlan100", {{"admin_status", "down"}});
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:cc"}}, SET_COMMAND));
+        EXPECT_EQ(Vlan100Mac, "02:00:00:00:00:cc");
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" up"));
+    }
+
+    // A MAC other than the system's needs the bridge's local entry for its VLAN,
+    // or the kernel floods frames for the SVI out of the member ports.
+    TEST_F(IntfMgrTest, VlanOverrideHasLocalBridgeEntryUntilChangedOrRemoved)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mgr.m_stateVlanTable.set("Vlan100", {{"state", "ok"}});
+        const std::vector<std::string> keys{"Vlan100"};
+        const auto fdb = [](const std::string &op, const std::string &mac) {
+            return "bridge fdb " + op + " " + mac + " dev Bridge vlan 100 permanent";
+        };
+        const auto fdbCommands = []() {
+            std::vector<std::string> cmds;
+            for (const auto &cmd : mockCallArgs)
+            {
+                if (cmd.find("bridge fdb") == 0)
+                {
+                    cmds.push_back(cmd);
+                }
+            }
+            return cmds;
+        };
+
+        gMacAddress = swss::MacAddress("00:11:22:33:44:55");
+        Vlan100Mac = "02:00:00:00:00:01";
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:AA"}}, SET_COMMAND));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({
+            fdb("replace", "02:00:00:00:00:aa"), fdb("del", "02:00:00:00:00:01")}));
+
+        // A change moves the entry
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:bb"}}, SET_COMMAND));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({
+            fdb("replace", "02:00:00:00:00:bb"), fdb("del", "02:00:00:00:00:aa")}));
+
+        // A repeat leaves the interface alone and only makes sure the entry is there
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.doIntfGeneralTask(keys, {{"mac_addr", "02:00:00:00:00:BB"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" down"));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({fdb("replace", "02:00:00:00:00:bb")}));
+
+        // Removing the override puts the base back, and the entry goes with the override
+        mgr.m_cfgVlanTable.set("Vlan100", {{"mac", "02:00:00:00:00:12"}});
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({
+            fdb("replace", "02:00:00:00:00:12"), fdb("del", "02:00:00:00:00:bb")}));
+
+        // The system MAC has its entry already, whichever way it is reached
+        const std::string systemMac = gMacAddress.to_string();
+        mgr.m_cfgVlanTable.del("Vlan100");
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
+        EXPECT_EQ(Vlan100Mac, systemMac);
+        EXPECT_EQ(fdbCommands(), std::vector<std::string>({fdb("del", "02:00:00:00:00:12")}));
+    }
+
+    // Adding a link-local address that is already there, as on a warm restart,
+    // is fine: no error and no retry. Other failures are still retried.
+    TEST_F(IntfMgrTest, LinkLocalAddressAlreadyPresentIsNotAFailure)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        const auto count = [](const std::string &needle) {
+            return std::count_if(mockCallArgs.begin(), mockCallArgs.end(), [&](const std::string &cmd) {
+                return cmd.find(needle) != std::string::npos;
+            });
+        };
+
+        mgr.m_intfLLAddresses["Vlan100"].insert("fe80::1/64");
+        for (const std::string error : {"Error: ipv6: address already assigned.\n",
+                                        "RTNETLINK answers: File exists\n"})
+        {
+            SCOPED_TRACE(error);
+            AddressExistsError = error;
+
+            mockCallArgs.clear();
+            mgr.setIntfIp("Vlan100", "add", swss::IpPrefix("fe80::1/64"));
+            EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"fe80::1/64\""), 1);
+            EXPECT_FALSE(commandWasIssued("disable_ipv6"));
+
+            // The replay of a cached link-local address on admin up is the same
+            mockCallArgs.clear();
+            mgr.replayLLIntfAddresses("Vlan100");
+            EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"fe80::1/64\""), 1);
+            EXPECT_FALSE(commandWasIssued("disable_ipv6"));
+
+            // Any other address keeps its retry
+            mockCallArgs.clear();
+            mgr.setIntfIp("Vlan100", "add", swss::IpPrefix("2001:db8::1/64"));
+            EXPECT_TRUE(commandWasIssued("disable_ipv6"));
+            EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"2001:db8::1/64\""), 2);
+        }
+
+        // So does a link-local add that fails for another reason
+        AddressExistsError = "Error: ipv6: IPv6 is disabled on this device.\n";
+        mockCallArgs.clear();
+        mgr.setIntfIp("Vlan100", "add", swss::IpPrefix("fe80::1/64"));
+        EXPECT_TRUE(commandWasIssued("disable_ipv6"));
+        EXPECT_EQ(count("/sbin/ip -6 address \"add\" \"fe80::1/64\""), 2);
+    }
+
+    TEST_F(IntfMgrTest, RestoringVlanBaseMacKeepsAdminDownSviDown)
+    {
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        mgr.m_cfgVlanTable.set("Vlan100", {{"mac", "02:00:00:00:00:12"}, {"admin_status", "down"}});
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(mgr.restoreVlanBaseMac("Vlan100"));
+        EXPECT_EQ(Vlan100Mac, "02:00:00:00:00:12");
+        EXPECT_FALSE(commandWasIssued("\"Vlan100\" up"));
+    }
+
+    TEST_F(IntfMgrTest, WarmReplayReconcilesRetainedVlanOverrideWithLatestBase)
+    {
+        const std::string vlan = "Vlan100";
+        const std::string latestBase = "02:00:00:00:00:12";
+        const auto zero = swss::MacAddress().to_string();
+        Vlan100Mac = "02:00:00:00:00:10";
+        swss::Table cfgVlan(m_config_db.get(), CFG_VLAN_TABLE_NAME);
+        swss::Table cfgIntf(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        swss::Table state(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        swss::Table app(m_app_db.get(), APP_INTF_TABLE_NAME);
+        cfgVlan.set(vlan, {{"mac", latestBase}});
+        cfgIntf.set(vlan, {{"ipv6_use_link_local_only", "enable"}, {"mac_addr", zero}});
+        state.set(vlan, {{"state", "ok"}});
+        app.set(vlan, {{"mac_addr", Vlan100Mac}});
+
+        swss::WarmStart::getInstance().m_enabled = true;
+        swss::IntfMgr mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        ASSERT_EQ(mgr.m_pendingReplayIntfList.count(vlan), 1);
+        ASSERT_EQ(mgr.addExistingData(&cfgIntf), 1);
+        mgr.doTask();
+        EXPECT_TRUE(mgr.m_pendingReplayIntfList.empty());
+        EXPECT_EQ(Vlan100Mac, latestBase);
+        std::string mac;
+        ASSERT_TRUE(app.hget(vlan, "mac_addr", mac));
+        EXPECT_EQ(mac, zero);
     }
 
     TEST_F(IntfMgrTest, testDoIntfGeneralTaskStaticAnycastGateway)

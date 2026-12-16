@@ -1,4 +1,7 @@
 #include <string.h>
+#include <arpa/inet.h>
+#include <sstream>
+#include <algorithm>
 #include <cstdint>
 #include "logger.h"
 #include "producerstatetable.h"
@@ -25,6 +28,95 @@ extern MacAddress gMacAddress;
 
 namespace
 {
+/*
+ * Link-local prefixes in the output of "ip -6 -o address show dev X scope
+ * link", without the one the kernel generated from the MAC "mac" (its
+ * "link/ether" text from "ip -o link show"). That one is regenerated on up;
+ * what is left was added on purpose and does not survive an admin down.
+ */
+std::vector<std::string> configuredLinkLocals(const std::string &link, const std::string &addrs)
+{
+    std::vector<std::string> prefixes;
+    unsigned int mac[6] = {};
+    bool has_mac = false;
+    auto pos = link.find(" link/ether ");
+    if (pos != std::string::npos)
+    {
+        has_mac = sscanf(link.c_str() + pos + strlen(" link/ether "), "%2x:%2x:%2x:%2x:%2x:%2x",
+                         &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) == 6;
+    }
+
+    std::istringstream lines(addrs);
+    std::string line;
+    while (std::getline(lines, line))
+    {
+        if (line.find("tentative") != std::string::npos || line.find("dadfailed") != std::string::npos)
+        {
+            continue;
+        }
+        std::istringstream tokens(line);
+        std::string token, prefix;
+        while (tokens >> token)
+        {
+            if (token == "inet6" && (tokens >> prefix))
+            {
+                break;
+            }
+            prefix.clear();
+        }
+        auto slash = prefix.find('/');
+        if (slash == std::string::npos || slash + 1 == prefix.size() ||
+            prefix.find_first_not_of("0123456789", slash + 1) != std::string::npos)
+        {
+            continue;
+        }
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, prefix.substr(0, slash).c_str(), &addr) != 1 ||
+            addr.s6_addr[0] != 0xfe || (addr.s6_addr[1] & 0xc0) != 0x80)
+        {
+            continue;
+        }
+        if (has_mac)
+        {
+            const uint8_t id[8] = {static_cast<uint8_t>(mac[0] ^ 0x02), static_cast<uint8_t>(mac[1]),
+                                   static_cast<uint8_t>(mac[2]), 0xff, 0xfe, static_cast<uint8_t>(mac[3]),
+                                   static_cast<uint8_t>(mac[4]), static_cast<uint8_t>(mac[5])};
+            if (memcmp(addr.s6_addr + 8, id, sizeof(id)) == 0)
+            {
+                continue;
+            }
+        }
+        prefixes.push_back(prefix);
+    }
+    return prefixes;
+}
+
+/* The MAC in the output of "ip -o link show dev X", in lower case, or empty. */
+std::string linkMac(const std::string &link)
+{
+    const std::string tag = " link/ether ";
+    auto pos = link.find(tag);
+    if (pos == std::string::npos)
+    {
+        return "";
+    }
+    std::string mac = link.substr(pos + tag.size(), 17);
+    std::transform(mac.begin(), mac.end(), mac.begin(), ::tolower);
+    if (mac.size() != 17)
+    {
+        return "";
+    }
+    for (size_t i = 0; i < mac.size(); i++)
+    {
+        const bool colon = (i % 3) == 2;
+        if (colon ? mac[i] != ':' : !isxdigit(static_cast<unsigned char>(mac[i])))
+        {
+            return "";
+        }
+    }
+    return mac;
+}
+
 bool parseMtu(const std::string &mtu, uint32_t &mtu_value)
 {
     try
@@ -49,17 +141,19 @@ bool parseMtu(const std::string &mtu, uint32_t &mtu_value)
 VlanMgr::VlanMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames,
         const vector<string> &stateTableNames) :
         Orch(cfgDb, stateDb, tableNames, stateTableNames),
-        m_cfgVlanTable(cfgDb, CFG_VLAN_TABLE_NAME),
-        m_cfgVlanMemberTable(cfgDb, CFG_VLAN_MEMBER_TABLE_NAME),
-        m_cfgLagMemberTable(cfgDb, CFG_LAG_MEMBER_TABLE_NAME),
-        m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
-        m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
-        m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
-        m_stateVlanMemberTable(stateDb, STATE_VLAN_MEMBER_TABLE_NAME),
         m_appVlanTableProducer(appDb, APP_VLAN_TABLE_NAME),
         m_appVlanMemberTableProducer(appDb, APP_VLAN_MEMBER_TABLE_NAME),
         m_appFdbTableProducer(appDb, APP_FDB_TABLE_NAME),
         m_appPortTableProducer(appDb, APP_PORT_TABLE_NAME),
+        m_cfgVlanTable(cfgDb, CFG_VLAN_TABLE_NAME),
+        m_cfgVlanMemberTable(cfgDb, CFG_VLAN_MEMBER_TABLE_NAME),
+        m_cfgLagMemberTable(cfgDb, CFG_LAG_MEMBER_TABLE_NAME),
+        m_cfgVlanIntfTable(cfgDb, CFG_VLAN_INTF_TABLE_NAME),
+        m_appVlanTable(appDb, APP_VLAN_TABLE_NAME),
+        m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
+        m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
+        m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
+        m_stateVlanMemberTable(stateDb, STATE_VLAN_MEMBER_TABLE_NAME),
         replayDone(false)
 {
     SWSS_LOG_ENTER();
@@ -202,10 +296,48 @@ bool VlanMgr::removeHostVlan(int vlan_id)
       + IP_CMD + " link del " + VLAN_PREFIX + std::to_string(vlan_id) + " && "
       + BRIDGE_CMD + " vlan del vid " + std::to_string(vlan_id) + " dev " + DOT1Q_BRIDGE_NAME + " self\"";
 
-    std::string res;
+    // A MAC of this VLAN that differs from the Bridge's has a local entry in
+    // the bridge, which the kernel does not drop with the VLAN. Take it out
+    // first: once the VID has left the Bridge the delete is refused (EINVAL)
+    // and the entry stays until a reboot.
+    std::string link, res;
+    swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(VLAN_PREFIX + std::to_string(vlan_id)), link);
+    const std::string mac = linkMac(link);
+    setHostVlanFdb(vlan_id, "del", mac);
+
+    res.clear();
     EXEC_WITH_ERROR_THROW(cmds, res);
 
     return true;
+}
+
+/*
+ * The Bridge's own MAC has a local entry per VLAN, which makes the bridge
+ * deliver frames for it to the host instead of flooding them. A VLAN interface
+ * with another MAC needs the same entry, or the bridge treats its MAC as an
+ * unknown unicast address and copies every frame to the other member ports in
+ * software. The system MAC already has its entry and is skipped.
+ */
+void VlanMgr::setHostVlanFdb(int vlan_id, const string &op, const string &mac)
+{
+    SWSS_LOG_ENTER();
+
+    string lower = mac;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower.empty() || lower == gMacAddress.to_string())
+    {
+        return;
+    }
+
+    // /sbin/bridge fdb {{replace|del}} {{mac}} dev Bridge vlan {{vlan_id}} permanent
+    const std::string cmd = std::string(BRIDGE_CMD) + " fdb " + op + " " + shellquote(lower) + " dev " +
+                            DOT1Q_BRIDGE_NAME + " vlan " + std::to_string(vlan_id) + " permanent";
+    std::string res;
+    int ret = swss::exec(cmd, res);
+    if (ret != 0)
+    {
+        SWSS_LOG_ERROR("Command '%s' failed with rc %d: %s", cmd.c_str(), ret, res.c_str());
+    }
 }
 
 bool VlanMgr::setHostVlanAdminState(int vlan_id, const string &admin_status)
@@ -244,37 +376,89 @@ bool VlanMgr::setHostVlanMtu(int vlan_id, uint32_t mtu)
     return false;
 }
 
-bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac)
+bool VlanMgr::setHostVlanMac(int vlan_id, const string &mac, bool admin_up)
 {
     SWSS_LOG_ENTER();
 
     std::string res;
+    const std::string dev = VLAN_PREFIX + std::to_string(vlan_id);
+    const std::string link_set = std::string(IP_CMD) + " link set " + dev;
 
     /*
-     * Bring down the bridge before changing MAC addresses of the bridge and the VLAN interface.
-     * This is done so that the IPv6 link-local addresses of the bridge and the VLAN interface
-     * are updated after MAC change.
-     * /sbin/ip link set Bridge down
+     * Going down removes every IPv6 link-local address of the interface, the
+     * configured ones included, and nothing else puts them back. Note them
+     * first and add them again after the interface is up. Skip this for a VLAN
+     * that stays down: its addresses are gone already and come back with it.
      */
-    string bridge_down(IP_CMD " link set " DOT1Q_BRIDGE_NAME " down");
-    EXEC_WITH_ERROR_THROW(bridge_down, res);
+    std::vector<std::string> linkLocals;
+    std::string link;
+    swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(dev), link);
+    const std::string oldMac = linkMac(link);
+    if (admin_up)
+    {
+        std::string addrs;
+        if (swss::exec(std::string(IP_CMD) + " -6 -o address show dev " + shellquote(dev) + " scope link", addrs) == 0)
+        {
+            linkLocals = configuredLinkLocals(link, addrs);
+        }
+    }
 
-    // The command should be generated as:
-    // /sbin/ip link set Vlan{{vlan_id}} address {{mac}} &&
-    // /sbin/ip link set Bridge address {{mac}}
-    ostringstream cmds;
-    cmds << IP_CMD " link set " VLAN_PREFIX + std::to_string(vlan_id) + " address " << shellquote(mac) << " && "
-            IP_CMD " link set " DOT1Q_BRIDGE_NAME " address " << shellquote(mac);
-    res.clear();
-    EXEC_WITH_ERROR_THROW(cmds.str(), res);
+    auto bringUp = [&]() {
+        std::string out;
+        EXEC_WITH_ERROR_THROW(link_set + " up", out);
+        for (const auto &prefix : linkLocals)
+        {
+            out.clear();
+            if (swss::exec(std::string(IP_CMD) + " -6 address add " + shellquote(prefix) + " dev " + shellquote(dev), out) != 0)
+            {
+                SWSS_LOG_WARN("Failed to restore %s on %s: %s", prefix.c_str(), dev.c_str(), out.c_str());
+            }
+        }
+    };
 
     /*
-     * Start up the bridge again.
-     * /sbin/ip link set Bridge up
+     * Only this VLAN interface is cycled, so that its IPv6 link-local address
+     * is regenerated from the new MAC. The shared Bridge is left alone, its
+     * address included: taking it down takes every VLAN interface down, which
+     * flaps the link-local addresses and routing sessions of the other SVIs.
      */
-    string bridge_up(IP_CMD " link set " DOT1Q_BRIDGE_NAME " up");
+    EXEC_WITH_ERROR_THROW(link_set + " down", res);
+
     res.clear();
-    EXEC_WITH_ERROR_THROW(bridge_up, res);
+    try
+    {
+        EXEC_WITH_ERROR_THROW(link_set + " address " + shellquote(mac), res);
+    }
+    catch (const std::runtime_error &)
+    {
+        // Don't leave the SVI down behind a rejected address.
+        if (admin_up)
+        {
+            try
+            {
+                bringUp();
+            }
+            catch (const std::runtime_error &)
+            {
+                SWSS_LOG_ERROR("Failed to bring %s back up", dev.c_str());
+            }
+        }
+        throw;
+    }
+
+    // Move the bridge's local entry along with the MAC.
+    std::string newMac = mac;
+    std::transform(newMac.begin(), newMac.end(), newMac.begin(), ::tolower);
+    setHostVlanFdb(vlan_id, "replace", newMac);
+    if (oldMac != newMac)
+    {
+        setHostVlanFdb(vlan_id, "del", oldMac);
+    }
+
+    if (admin_up)
+    {
+        bringUp();
+    }
 
     return true;
 }
@@ -538,6 +722,22 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             }
 
             bool vlan_state_ok = isVlanStateOk(key);
+            bool adopt_host_vlan = vlan_state_ok && m_vlans.find(key) == m_vlans.end();
+            if (adopt_host_vlan)
+            {
+                // A retained APP_DB row records the base MAC from before replay.
+                string appliedMac;
+                if (m_appVlanTable.hget(key, "mac", appliedMac))
+                {
+                    m_hostVlanMacs.emplace(key, appliedMac);
+                }
+            }
+            auto appliedMac = m_hostVlanMacs.find(key);
+            bool baseMacChanged = appliedMac != m_hostVlanMacs.end() && appliedMac->second != mac;
+            // Removing VLAN.mac is a change to the system MAC. A new VLAN
+            // without an explicit base already starts with the system MAC.
+            bool needsBaseMac = baseMacChanged || (has_mac && appliedMac == m_hostVlanMacs.end());
+            bool replayBaseChange = warm_replay && vlan_state_ok && baseMacChanged;
             /* A warm replay keeps the host VLAN as it is until the update is applied. */
             bool skip_host_changes = warm_replay && vlan_state_ok;
 
@@ -548,11 +748,12 @@ void VlanMgr::doVlanTask(Consumer &consumer)
              *
              * Otherwise, it is new VLAN create or VLAN attribute update like admin_status/mtu change,
              * proceed with regular processing. A legacy over-limit mtu is processed even when
-             * the state is ok, so the clamped value is published and the replay can complete.
+             * the state is ok. Replay a changed base MAC too, so the RIF can
+             * inherit the latest base if the interface override is removed.
              */
-            if (vlan_state_ok && m_vlans.find(key) == m_vlans.end())
+            if (adopt_host_vlan)
             {
-                if (!mtu_clamped)
+                if (!mtu_clamped && !replayBaseChange)
                 {
                     SWSS_LOG_DEBUG("%s already created", kfvKey(t).c_str());
                     m_vlans.insert(key);
@@ -560,7 +761,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                     it = consumer.m_toSync.erase(it);
                     continue;
                 }
-                SWSS_LOG_DEBUG("%s already created, applying the clamped mtu", kfvKey(t).c_str());
+                SWSS_LOG_DEBUG("%s already created, reconciling VLAN attributes", key.c_str());
                 skip_host_changes = true;
             }
 
@@ -592,16 +793,23 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 continue;
             }
 
-            if (!skip_host_changes)
+            if (!skip_host_changes && has_admin_status)
             {
-                if (has_admin_status)
+                setHostVlanAdminState(vlan_id, admin_status);
+            }
+            if (replayBaseChange || (!skip_host_changes && needsBaseMac))
+            {
+                // intfmgrd owns the SVI address while an interface override is configured.
+                string overrideMac;
+                bool hasOverride = m_cfgVlanIntfTable.hget(key, "mac_addr", overrideMac) &&
+                                   !overrideMac.empty() && overrideMac != MacAddress().to_string();
+                // Keep the live SVI intact while the override is active.
+                // Publish the new fallback for intfmgrd and orchagent to inherit later.
+                if (!hasOverride)
                 {
-                    setHostVlanAdminState(vlan_id, admin_status);
+                    setHostVlanMac(vlan_id, mac, admin_status != "down");
                 }
-                if (has_mac)
-                {
-                    setHostVlanMac(vlan_id, mac);
-                }
+                m_hostVlanMacs[key] = mac;
             }
 
             if (has_admin_status)
@@ -654,6 +862,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             {
                 removeHostVlan(vlan_id);
                 m_vlans.erase(key);
+                m_hostVlanMacs.erase(key);
                 m_appVlanTableProducer.del(key);
                 m_stateVlanTable.del(key);
             }

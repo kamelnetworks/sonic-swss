@@ -11,6 +11,7 @@
 #include "aclorch.h"
 #include "request_parser.h"
 #include "ipaddresses.h"
+#include "macaddress.h"
 #include "producerstatetable.h"
 #include "observer.h"
 #include "nexthopgroupkey.h"
@@ -261,7 +262,8 @@ class VNetOrch : public Orch2
 public:
     VNetOrch(DBConnector *db, const std::string&, VNET_EXEC op = VNET_EXEC::VNET_EXEC_VRF);
 
-    bool setIntf(const string& alias, const string name, const IpPrefix *prefix = nullptr, const bool adminUp = true, const uint32_t mtu = 0);
+    bool setIntf(const string& alias, const string name, const IpPrefix *prefix = nullptr, const bool adminUp = true,
+                 const uint32_t mtu = 0, const swss::MacAddress &macOverride = swss::MacAddress());
     bool delIntf(const string& alias, const string name, const IpPrefix *prefix = nullptr);
 
     bool isVnetExists(const std::string& name) const

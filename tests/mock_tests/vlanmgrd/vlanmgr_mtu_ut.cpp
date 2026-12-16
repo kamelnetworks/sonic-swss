@@ -22,6 +22,15 @@ namespace vlanmgr_mtu_ut
 
     /* Exit status of "ip link set Vlan100 mtu ..." (the kernel refuses an mtu above the Bridge's) */
     static int mock_set_mtu_rc;
+    /* Exit status of "ip link set Vlan100 address ..." */
+    static int mock_set_mac_rc;
+    /* Output of the read-only queries vlanmgrd makes before it cycles Vlan100 for a new MAC */
+    static string mock_link_show_out;
+    static string mock_addr_show_out;
+    /* The MAC of Vlan100 as "ip -o link show" reports it, kept up to date by the address writes */
+    static string mock_link_mac;
+    static const string LINK_SHOW_CMD = "/sbin/ip -o link show dev \"Vlan100\"";
+    static const string ADDR_SHOW_CMD = "/sbin/ip -6 -o address show dev \"Vlan100\" scope link";
 
     static int cb(const string &cmd, string &stdout)
     {
@@ -31,7 +40,35 @@ namespace vlanmgr_mtu_ut
             stdout = "RTNETLINK answers: Numerical result out of range";
             return mock_set_mtu_rc;
         }
+        if (cmd == LINK_SHOW_CMD)
+        {
+            stdout = mock_link_show_out.empty()
+                ? "7: Vlan100@Bridge: <BROADCAST,MULTICAST> mtu 9100 qdisc noqueue state DOWN mode DEFAULT group default qlen 1000\\"
+                  "    link/ether " + mock_link_mac + " brd ff:ff:ff:ff:ff:ff\n"
+                : mock_link_show_out;
+            return 0;
+        }
+        if (cmd == ADDR_SHOW_CMD)
+        {
+            stdout = mock_addr_show_out;
+            return 0;
+        }
+        const string addrCmd = "/sbin/ip link set Vlan100 address \"";
+        if (cmd.find(addrCmd) != string::npos)
+        {
+            if (mock_set_mac_rc == 0)
+            {
+                mock_link_mac = cmd.substr(addrCmd.size(), 17);
+            }
+            return mock_set_mac_rc;
+        }
         return 0;
+    }
+
+    /* The bridge's local entry for a VLAN interface MAC, as vlanmgrd runs it */
+    static string fdbCmd(const string &op, const string &mac, int vlan = 100)
+    {
+        return "/sbin/bridge fdb " + op + " \"" + mac + "\" dev Bridge vlan " + to_string(vlan) + " permanent";
     }
 
     static vector<string> mtuCommands()
@@ -69,6 +106,10 @@ namespace vlanmgr_mtu_ut
             gMacAddress = MacAddress("00:11:22:33:44:55");
             mockCallArgs.clear();
             mock_set_mtu_rc = 0;
+            mock_set_mac_rc = 0;
+            mock_link_show_out.clear();
+            mock_addr_show_out.clear();
+            mock_link_mac = "00:11:22:33:44:55";
             callback = cb;
 
             createVlanMgr();
@@ -404,6 +445,327 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(value, "00:11:22:33:44:77");
         ASSERT_TRUE(m_appVlanTable->hget(VLAN, "admin_status", value));
         EXPECT_EQ(value, "down");
+    }
+
+    TEST_F(VlanMgrMtuTest, MtuOnlyUpdateAndRevertPreserveConfiguredSviMac)
+    {
+        const string baseMac = "02:00:00:00:00:10";
+        const string overrideMac = "02:00:00:00:00:11";
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", overrideMac}});
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+        mockCallArgs.clear();
+
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}, {"mtu", "9000"}});
+        EXPECT_EQ(appMtu(), "9000");
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_EQ(mtuCommands(), vector<string>({SET_MTU_CMD + "9000", SET_MTU_CMD + "9100"}));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        string value;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", value));
+        EXPECT_EQ(value, baseMac);
+
+        const string newBaseMac = "02:00:00:00:00:12";
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", newBaseMac}});
+        EXPECT_EQ(countCommands("Bridge address"), 0);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", value));
+        EXPECT_EQ(value, newBaseMac);
+    }
+
+    TEST_F(VlanMgrMtuTest, RemovingBaseUnderOverrideAllowsReaddingSameMac)
+    {
+        const string baseMac = "02:00:00:00:00:10";
+        const string systemMac = gMacAddress.to_string();
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", "02:00:00:00:00:11"},
+                                   {"ipv6_use_link_local_only", "enable"}});
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}});
+        string appliedMac;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, systemMac);
+        EXPECT_EQ(countCommands("Bridge address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mtu", "9000"}});
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+
+        cfgVlanIntfTable.hdel(VLAN, "mac_addr");
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}});
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, baseMac);
+        EXPECT_EQ(countCommands("link set Bridge"), 0);
+        EXPECT_EQ(countCommands("Vlan100 address \"" + baseMac + "\""), 1);
+    }
+
+    /* A base MAC change on a VLAN without an override must not disturb another
+     * VLAN's overridden SVI: only the changed VLAN interface is cycled and the
+     * shared Bridge is not touched (buildimage #332) */
+    TEST_F(VlanMgrMtuTest, BaseMacChangeCyclesOnlyItsOwnVlan)
+    {
+        const string firstMac = "02:00:00:00:00:10";
+        const string secondMac = "02:00:00:00:00:12";
+        const string set = "/sbin/ip link set Vlan100 ";
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set("Vlan200", {{"mac_addr", "02:00:00:00:00:11"}});
+        setVlanKey("Vlan200", {{"vlanid", "200"}, {"mac", "02:00:00:00:00:20"}});
+        setVlan({{"vlanid", "100"}});
+
+        /* Add, change and remove the VLAN.mac of the VLAN without an override.
+         * The bridge's local entry for the MAC moves along with it. */
+        const vector<pair<vector<FieldValueTuple>, vector<string>>> updates{
+            {{{"vlanid", "100"}, {"mac", firstMac}},
+             {set + "address \"" + firstMac + "\"", fdbCmd("replace", firstMac)}},
+            {{{"vlanid", "100"}, {"mac", secondMac}},
+             {set + "address \"" + secondMac + "\"", fdbCmd("replace", secondMac), fdbCmd("del", firstMac)}},
+            /* Back on the system MAC, which has its entry already */
+            {{{"vlanid", "100"}},
+             {set + "address \"" + gMacAddress.to_string() + "\"", fdbCmd("del", secondMac)}},
+        };
+        for (const auto &update : updates)
+        {
+            mockCallArgs.clear();
+            setVlan(update.first);
+            vector<string> expected{SET_MTU_CMD + "9100", LINK_SHOW_CMD, ADDR_SHOW_CMD, set + "down"};
+            expected.insert(expected.end(), update.second.begin(), update.second.end());
+            expected.push_back(set + "up");
+            EXPECT_EQ(mockCallArgs, expected);
+        }
+
+        /* An admin down VLAN interface stays down */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", firstMac}, {"admin_status", "down"}});
+        EXPECT_EQ(countCommands(set + "address \"" + firstMac + "\""), 1);
+        EXPECT_EQ(countCommands(set + "up"), 0);
+        EXPECT_EQ(countCommands(ADDR_SHOW_CMD), 0);
+        EXPECT_EQ(countCommands("-6 address add"), 0);
+        EXPECT_EQ(countCommands(fdbCmd("replace", firstMac)), 1);
+        EXPECT_EQ(countCommands("link set Bridge"), 0);
+        EXPECT_EQ(countCommands("Vlan200"), 0);
+        EXPECT_EQ(countCommands("vlan 200"), 0);
+    }
+
+    /* A MAC other than the system's needs the bridge's local entry for its VLAN
+     * (buildimage #332): without it the kernel floods frames for the SVI out of
+     * the member ports. Set, change, remove and delete are all covered. */
+    TEST_F(VlanMgrMtuTest, BaseMacHasLocalBridgeEntryUntilRemoved)
+    {
+        const string firstMac = "02:00:00:00:00:10";
+        const string secondMac = "02:00:00:00:00:12";
+        const string set = "/sbin/ip link set Vlan100 ";
+
+        /* Created with a custom MAC: an entry for it only, none for the system MAC */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", firstMac}});
+        EXPECT_EQ(countCommands("fdb"), 1);
+        EXPECT_EQ(countCommands(fdbCmd("replace", firstMac)), 1);
+
+        /* Upper case input is entered the way the kernel prints it */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", "02:00:00:00:00:1A"}});
+        EXPECT_EQ(countCommands("fdb"), 2);
+        EXPECT_EQ(countCommands(fdbCmd("replace", "02:00:00:00:00:1a")), 1);
+        EXPECT_EQ(countCommands(fdbCmd("del", firstMac)), 1);
+
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", secondMac}});
+        EXPECT_EQ(countCommands(fdbCmd("replace", secondMac)), 1);
+        EXPECT_EQ(countCommands(fdbCmd("del", "02:00:00:00:00:1a")), 1);
+
+        /* Updates that leave the MAC alone leave the entry alone */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", secondMac}, {"mtu", "9000"}});
+        EXPECT_EQ(countCommands("fdb"), 0);
+
+        /* A rejected MAC changes nothing in the bridge */
+        mock_set_mac_rc = 1;
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", firstMac}}, 1);
+        EXPECT_EQ(countCommands("fdb"), 0);
+        mock_set_mac_rc = 0;
+        m_vlanMgr->doTask();
+        EXPECT_EQ(countCommands(fdbCmd("replace", firstMac)), 1);
+        EXPECT_EQ(countCommands(fdbCmd("del", secondMac)), 1);
+
+        /* Deleting the VLAN takes the entry out while the VID is still on the
+         * Bridge; the kernel refuses the delete afterwards */
+        mockCallArgs.clear();
+        delVlan();
+        ASSERT_EQ(mockCallArgs.size(), 3u);
+        EXPECT_EQ(mockCallArgs[0], LINK_SHOW_CMD);
+        EXPECT_EQ(mockCallArgs[1], fdbCmd("del", firstMac));
+        EXPECT_NE(mockCallArgs[2].find("vlan del vid 100 dev Bridge self"), string::npos);
+
+        /* A VLAN on the system MAC has nothing to remove */
+        mock_link_mac = gMacAddress.to_string();
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}});
+        EXPECT_EQ(countCommands("fdb"), 0);
+        mockCallArgs.clear();
+        delVlan();
+        EXPECT_EQ(countCommands("fdb"), 0);
+    }
+
+    /* The MAC on the interface at delete time decides which entry goes, so an
+     * override that intfmgrd put there is cleaned up too */
+    TEST_F(VlanMgrMtuTest, DeleteRemovesEntryOfTheMacOnTheInterface)
+    {
+        const string overrideMac = "02:00:00:00:00:11";
+        setVlan({{"vlanid", "100"}, {"mac", "02:00:00:00:00:10"}});
+        mock_link_mac = overrideMac;
+        mockCallArgs.clear();
+        delVlan();
+        EXPECT_EQ(countCommands(fdbCmd("del", overrideMac)), 1);
+        EXPECT_EQ(countCommands("fdb"), 1);
+    }
+
+    /* Going down drops the configured link-local addresses, and only vlanmgrd
+     * sees this cycle, so it puts them back after the interface is up */
+    TEST_F(VlanMgrMtuTest, ConfiguredLinkLocalRestoredAfterBaseMacChange)
+    {
+        const string oldMac = "00:11:22:33:44:55";
+        const string mac = "02:00:00:00:00:10";
+        const string set = "/sbin/ip link set Vlan100 ";
+        setVlan({{"vlanid", "100"}});
+
+        /* A configured address, the kernel's own for the old MAC, and a
+         * global one that a link scope query does not return */
+        mock_link_show_out = "7: Vlan100@Bridge: <BROADCAST,MULTICAST,UP> mtu 9100 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\"
+                             "    link/ether " + oldMac + " brd ff:ff:ff:ff:ff:ff\n";
+        mock_addr_show_out = "7: Vlan100    inet6 fe80::1/64 scope link \\       valid_lft forever preferred_lft forever\n"
+                             "7: Vlan100    inet6 fe80::211:22ff:fe33:4455/64 scope link \\       valid_lft forever preferred_lft forever\n"
+                             "7: Vlan100    inet6 fe80::2/64 scope link tentative \\       valid_lft forever preferred_lft forever\n";
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", mac}});
+        EXPECT_EQ(mockCallArgs, vector<string>({
+            SET_MTU_CMD + "9100",
+            LINK_SHOW_CMD,
+            ADDR_SHOW_CMD,
+            set + "down",
+            set + "address \"" + mac + "\"",
+            fdbCmd("replace", mac),
+            set + "up",
+            "/sbin/ip -6 address add \"fe80::1/64\" dev \"Vlan100\"",
+        }));
+
+        /* Nothing is added back to a VLAN that is configured down */
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", oldMac}, {"admin_status", "down"}});
+        EXPECT_EQ(countCommands("-6 address add"), 0);
+        EXPECT_EQ(countCommands(set + "up"), 0);
+
+        /* A rejected MAC restores them too */
+        mock_set_mac_rc = 1;
+        mockCallArgs.clear();
+        setVlan({{"vlanid", "100"}, {"mac", mac}}, 1);
+        EXPECT_EQ(countCommands(set + "up"), 1);
+        EXPECT_EQ(countCommands("/sbin/ip -6 address add \"fe80::1/64\" dev \"Vlan100\""), 1);
+    }
+
+    /* A rejected MAC must not leave the VLAN interface down */
+    TEST_F(VlanMgrMtuTest, BaseMacFailureBringsVlanBackUp)
+    {
+        const string mac = "02:00:00:00:00:10";
+        const string set = "/sbin/ip link set Vlan100 ";
+        const vector<FieldValueTuple> withMac{{"vlanid", "100"}, {"mac", mac}};
+        setVlan({{"vlanid", "100"}});
+
+        mockCallArgs.clear();
+        mock_set_mac_rc = 1;
+        /* Orch::doTask() logs the failure and keeps the update pending */
+        setVlan(withMac, 1);
+        /* The rejected write leaves the bridge alone */
+        const vector<string> failed{
+            SET_MTU_CMD + "9100",
+            LINK_SHOW_CMD,
+            ADDR_SHOW_CMD,
+            set + "down",
+            set + "address \"" + mac + "\"",
+            set + "up",
+        };
+        EXPECT_EQ(mockCallArgs, failed);
+
+        /* The retry applies the MAC once the kernel accepts it */
+        mock_set_mac_rc = 0;
+        mockCallArgs.clear();
+        m_vlanMgr->doTask();
+        EXPECT_EQ(m_vlanConsumer->m_toSync.size(), 0);
+        EXPECT_EQ(mockCallArgs, vector<string>({
+            SET_MTU_CMD + "9100",
+            LINK_SHOW_CMD,
+            ADDR_SHOW_CMD,
+            set + "down",
+            set + "address \"" + mac + "\"",
+            fdbCmd("replace", mac),
+            set + "up",
+        }));
+        string appliedMac;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, mac);
+    }
+
+    TEST_F(VlanMgrMtuTest, WarmReplayKeepsHostMacOnNextMtuUpdate)
+    {
+        const string baseMac = "02:00:00:00:00:10";
+        const vector<FieldValueTuple> saved{{"vlanid", "100"}, {"mac", baseMac}, {"mtu", "9100"}};
+        Table stateVlanTable(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        stateVlanTable.set(VLAN, {{"state", "ok"}});
+        m_cfgVlanTable->set(VLAN, saved);
+        m_appVlanTable->set(VLAN, {{"mac", baseMac}, {"mtu", "9100"}});
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", "02:00:00:00:00:11"}});
+
+        WarmStart::initialize("vlanmgrd", "swss");
+        WarmStart::getInstance().m_enabled = true;
+        createVlanMgr();
+        ASSERT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+        setVlan(saved);
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+        EXPECT_TRUE(mockCallArgs.empty());
+
+        setVlan({{"vlanid", "100"}, {"mac", baseMac}, {"mtu", "9000"}});
+        EXPECT_EQ(appMtu(), "9000");
+        setVlan(saved);
+        EXPECT_EQ(appMtu(), "9100");
+        EXPECT_EQ(mtuCommands(), vector<string>({SET_MTU_CMD + "9000", SET_MTU_CMD + "9100"}));
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+    }
+
+    TEST_F(VlanMgrMtuTest, WarmReplayPublishesChangedBaseUnderSviOverride)
+    {
+        const string latestBase = "02:00:00:00:00:12";
+        const vector<FieldValueTuple> saved{{"vlanid", "100"}, {"mac", latestBase}, {"mtu", "9100"}};
+        Table stateVlanTable(m_state_db.get(), STATE_VLAN_TABLE_NAME);
+        stateVlanTable.set(VLAN, {{"state", "ok"}});
+        m_cfgVlanTable->set(VLAN, saved);
+        m_appVlanTable->set(VLAN, {{"mac", "02:00:00:00:00:10"}, {"mtu", "9100"}});
+        Table cfgVlanIntfTable(m_config_db.get(), CFG_VLAN_INTF_TABLE_NAME);
+        cfgVlanIntfTable.set(VLAN, {{"mac_addr", "02:00:00:00:00:11"}});
+
+        WarmStart::initialize("vlanmgrd", "swss");
+        WarmStart::getInstance().m_enabled = true;
+        createVlanMgr();
+        ASSERT_EQ(m_vlanMgr->m_vlanReplay.count(VLAN), 1);
+        setVlan(saved);
+        EXPECT_TRUE(m_vlanMgr->m_vlanReplay.empty());
+        string appliedMac;
+        ASSERT_TRUE(m_appVlanTable->hget(VLAN, "mac", appliedMac));
+        EXPECT_EQ(appliedMac, latestBase);
+        EXPECT_EQ(countCommands("Bridge address"), 0);
+        EXPECT_EQ(countCommands("Bridge down"), 0);
+        EXPECT_EQ(countCommands("Vlan100 address"), 0);
     }
 
     /* Removing mtu from the desired row supersedes a pending retry of the old
