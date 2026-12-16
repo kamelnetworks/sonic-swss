@@ -2379,7 +2379,10 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
     }
 
     const auto full_map_entry_name = request.getFullKey();
-    if (isVrfMapExists(full_map_entry_name))
+    const auto existing = vxlan_vrf_table_.find(full_map_entry_name);
+    if (existing != vxlan_vrf_table_.end() &&
+        existing->second.encap_id != SAI_NULL_OBJECT_ID &&
+        existing->second.decap_id != SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_ERROR("Vxlan map '%s' is already exist", full_map_entry_name.c_str());
         return true;
@@ -2423,9 +2426,11 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
     }
 
     const auto tunnel_map_entry_name = request.getKeyString(1);
-    vrf_map_entry_t entry;
     try
     {
+        // Keep partial progress in the table so SET retries and DEL can
+        // account for each successfully created SAI entry exactly once.
+        auto& entry = vxlan_vrf_table_[full_map_entry_name];
         entry.isL2Vni = vxlan_tun_map_orch->isVniVlanMapExists(vni_id, vniVlanMapName, &tnl_map_entry_id, &vlan_id, true);
         entry.vni_id = vni_id;
         if (entry.isL2Vni)
@@ -2438,17 +2443,22 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
             }
             SWSS_LOG_DEBUG("remove_tunnel_map_entry name %s, vlan %d, vni %d\n", entry.vniVlanMapName.c_str(), entry.vlan_id, entry.vni_id);
         }
-        /*
-         * Create encap and decap mapper
-         */
-        entry.encap_id = tunnel_obj->addEncapMapperEntry(vrf_id, vni_id);
-        if (entry.encap_id != SAI_NULL_OBJECT_ID)
+        if (entry.encap_id == SAI_NULL_OBJECT_ID)
         {
+            entry.encap_id = tunnel_obj->addEncapMapperEntry(vrf_id, vni_id);
+            if (entry.encap_id == SAI_NULL_OBJECT_ID)
+            {
+                return false;
+            }
             vrf_orch->increaseVrfRefCount(vrf_name);
         }
-        entry.decap_id = tunnel_obj->addDecapMapperEntry(vrf_id, vni_id);
-        if (entry.decap_id != SAI_NULL_OBJECT_ID)
+        if (entry.decap_id == SAI_NULL_OBJECT_ID)
         {
+            entry.decap_id = tunnel_obj->addDecapMapperEntry(vrf_id, vni_id);
+            if (entry.decap_id == SAI_NULL_OBJECT_ID)
+            {
+                return false;
+            }
             vrf_orch->increaseVrfRefCount(vrf_name);
         }
 
@@ -2463,7 +2473,6 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
         SWSS_LOG_DEBUG("Vxlan tunnel encap entry '%" PRIx64 "' decap entry '0x%" PRIx64 "'",
                 entry.encap_id, entry.decap_id);
 
-        vxlan_vrf_table_[full_map_entry_name] = entry;
         vxlan_vrf_tunnel_[vrf_name] = tunnel_obj->getTunnelId();
     }
     catch(const std::runtime_error& error)
@@ -2504,22 +2513,19 @@ bool VxlanVrfMapOrch::delOperation(const Request& request)
     }
     string vrf_name = full_map_entry_name.substr(pos);
 
-    if (!vrf_orch->isVRFexists(vrf_name))
+    auto& entry = vxlan_vrf_table_.at(full_map_entry_name);
+    // A restore-only retry needs the VLAN mappers, even after VRFOrch
+    // deletes the VRF whose last references were released on the first pass.
+    if ((entry.encap_id != SAI_NULL_OBJECT_ID || entry.decap_id != SAI_NULL_OBJECT_ID) &&
+        !vrf_orch->isVRFexists(vrf_name))
     {
         SWSS_LOG_ERROR("VxlanVrfMapOrch VRF '%s' not present", vrf_name.c_str());
         return false;
     }
     SWSS_LOG_NOTICE("VxlanVrfMapOrch VRF VNI mapping '%s' remove vrf %s", full_map_entry_name.c_str(), vrf_name.c_str());
     auto tunnel_name = request.getKeyString(0);
-    auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
-
     try
     {
-        /*
-         * Remove encap and decap mapper
-         */
-        auto& entry = vxlan_vrf_table_.at(full_map_entry_name);
-
         SWSS_LOG_NOTICE("VxlanVrfMapOrch Vxlan tunnel VRF encap entry '%" PRIx64 "' decap entry '0x%" PRIx64 "'",
                 entry.encap_id, entry.decap_id);
 
@@ -2553,10 +2559,14 @@ bool VxlanVrfMapOrch::delOperation(const Request& request)
             vrf_orch->decreaseVrfRefCount(vrf_name);
         }
 
-        if (entry.isL2Vni &&
-            !vxlan_tun_map_orch->restoreVlanMapEntries(entry.vniVlanMapName, *tunnel_obj))
+        if (entry.isL2Vni && vxlan_tun_map_orch->isTunnelMapExists(entry.vniVlanMapName))
         {
-            return false;
+            if (!tunnel_orch->isTunnelExists(tunnel_name) ||
+                !vxlan_tun_map_orch->restoreVlanMapEntries(
+                    entry.vniVlanMapName, *tunnel_orch->getVxlanTunnel(tunnel_name)))
+            {
+                return false;
+            }
         }
 
         vxlan_vrf_table_.erase(full_map_entry_name);
