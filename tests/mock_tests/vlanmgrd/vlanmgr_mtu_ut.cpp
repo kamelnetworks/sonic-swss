@@ -598,13 +598,14 @@ namespace vlanmgr_mtu_ut
         EXPECT_EQ(countCommands(fdbCmd("replace", firstMac)), 1);
         EXPECT_EQ(countCommands(fdbCmd("del", secondMac)), 1);
 
-        /* Deleting the VLAN takes the entry out, after the interface is gone */
+        /* Deleting the VLAN takes the entry out while the VID is still on the
+         * Bridge; the kernel refuses the delete afterwards */
         mockCallArgs.clear();
         delVlan();
         ASSERT_EQ(mockCallArgs.size(), 3u);
         EXPECT_EQ(mockCallArgs[0], LINK_SHOW_CMD);
-        EXPECT_NE(mockCallArgs[1].find("link del Vlan100"), string::npos);
-        EXPECT_EQ(mockCallArgs[2], fdbCmd("del", firstMac));
+        EXPECT_EQ(mockCallArgs[1], fdbCmd("del", firstMac));
+        EXPECT_NE(mockCallArgs[2].find("vlan del vid 100 dev Bridge self"), string::npos);
 
         /* A VLAN on the system MAC has nothing to remove */
         mock_link_mac = gMacAddress.to_string();

@@ -297,14 +297,16 @@ bool VlanMgr::removeHostVlan(int vlan_id)
       + BRIDGE_CMD + " vlan del vid " + std::to_string(vlan_id) + " dev " + DOT1Q_BRIDGE_NAME + " self\"";
 
     // A MAC of this VLAN that differs from the Bridge's has a local entry in
-    // the bridge, which the kernel does not drop with the VLAN.
+    // the bridge, which the kernel does not drop with the VLAN. Take it out
+    // first: once the VID has left the Bridge the delete is refused (EINVAL)
+    // and the entry stays until a reboot.
     std::string link, res;
     swss::exec(std::string(IP_CMD) + " -o link show dev " + shellquote(VLAN_PREFIX + std::to_string(vlan_id)), link);
     const std::string mac = linkMac(link);
-
-    EXEC_WITH_ERROR_THROW(cmds, res);
-
     setHostVlanFdb(vlan_id, "del", mac);
+
+    res.clear();
+    EXEC_WITH_ERROR_THROW(cmds, res);
 
     return true;
 }
