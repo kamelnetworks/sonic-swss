@@ -246,7 +246,7 @@ namespace vxlanorch_test
                 tunnel_map_entry_t map_entry;
                 map_entry.vni_id = std::stoi(vni);
                 map_entry.vlan_id = std::stoi(vlan.substr(4)); // Remove "Vlan" prefix
-                map_entry.map_entry_id = SAI_NULL_OBJECT_ID; // For testing, we don't need actual SAI objects
+                map_entry.installed = true; // For testing, we don't need actual SAI objects
 
                 m_vxlanTunnelMapOrch->vxlan_tunnel_map_table_[full_key] = map_entry;
             }
@@ -1325,6 +1325,335 @@ namespace vxlanorch_test
         EXPECT_TRUE(remoteVniConsumer()->m_toSync.empty());
         EXPECT_TRUE(isFloodMember());
         EXPECT_EQ(imrRefCount(), 1);
+    }
+
+    struct CapturedVlanMap
+    {
+        sai_object_id_t id;
+        sai_object_id_t map;
+        int32_t type;
+        uint16_t vlan;
+        uint32_t vni;
+    };
+
+    static vector<CapturedVlanMap> vlanMapCreates;
+    static vector<sai_object_id_t> vlanMapRemoves;
+    static int32_t failMapType;
+    static decltype(sai_tunnel_api->create_tunnel_map_entry) savedCreateVlanMap;
+    static decltype(sai_tunnel_api->remove_tunnel_map_entry) savedRemoveVlanMap;
+
+    static sai_status_t captureVlanMap(sai_object_id_t *id, sai_object_id_t sw,
+                                      uint32_t count, const sai_attribute_t *attrs)
+    {
+        CapturedVlanMap entry{};
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const auto& attr = attrs[i];
+            switch (attr.id)
+            {
+                case SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE: entry.type = attr.value.s32; break;
+                case SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP: entry.map = attr.value.oid; break;
+                case SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_KEY:
+                case SAI_TUNNEL_MAP_ENTRY_ATTR_VLAN_ID_VALUE: entry.vlan = attr.value.u16; break;
+                case SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY:
+                case SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE: entry.vni = attr.value.u32; break;
+            }
+        }
+
+        if (entry.type == failMapType)
+        {
+            return SAI_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        auto status = savedCreateVlanMap(id, sw, count, attrs);
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            entry.id = *id;
+            vlanMapCreates.push_back(entry);
+        }
+        return status;
+    }
+
+    static sai_status_t captureVlanMapRemoval(sai_object_id_t id)
+    {
+        auto status = savedRemoveVlanMap(id);
+        if (status == SAI_STATUS_SUCCESS)
+        {
+            vlanMapRemoves.push_back(id);
+        }
+        return status;
+    }
+
+    class VxlanVlanMapTest : public MockOrchTest
+    {
+    protected:
+        const string mapKey = "vtep350:map_19010_Vlan3910";
+        unique_ptr<VxlanTunnelMapOrch> mapOrch;
+        unique_ptr<EvpnNvoOrch> nvoOrch;
+        bool hadPlatform = false;
+        string originalPlatform;
+
+        void ApplyInitialConfigs() override
+        {
+            Table ports(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto initialPorts = ut_helper::getInitialSaiPorts();
+            for (const auto& entry: initialPorts)
+            {
+                ports.set(entry.first, entry.second);
+            }
+            ports.set("PortConfigDone", {{"count", to_string(initialPorts.size())}});
+            ports.set("PortInitDone", {});
+            gPortsOrch->addExistingData(&ports);
+            static_cast<Orch*>(gPortsOrch)->doTask();
+        }
+
+        void PostSetUp() override
+        {
+            if (const auto* platform = getenv("platform"))
+            {
+                hadPlatform = true;
+                originalPlatform = platform;
+            }
+            setenv("platform", "marvell-teralynx", 1);
+
+            vlanMapCreates.clear();
+            vlanMapRemoves.clear();
+            failMapType = -1;
+            savedCreateVlanMap = sai_tunnel_api->create_tunnel_map_entry;
+            savedRemoveVlanMap = sai_tunnel_api->remove_tunnel_map_entry;
+            sai_tunnel_api->create_tunnel_map_entry = captureVlanMap;
+            sai_tunnel_api->remove_tunnel_map_entry = captureVlanMapRemoval;
+
+            m_VxlanTunnelOrch->is_dip_tunnel_supported = false;
+            mapOrch = make_unique<VxlanTunnelMapOrch>(m_app_db.get(), APP_VXLAN_TUNNEL_MAP_TABLE_NAME);
+            gDirectory.set(mapOrch.get());
+
+            Table vlan(m_app_db.get(), APP_VLAN_TABLE_NAME);
+            vlan.set("Vlan3910", {{"admin_status", "up"}, {"mtu", "9100"}});
+            gPortsOrch->addExistingData(&vlan);
+            static_cast<Orch*>(gPortsOrch)->doTask();
+        }
+
+        void PreTearDown() override
+        {
+            sai_tunnel_api->create_tunnel_map_entry = savedCreateVlanMap;
+            sai_tunnel_api->remove_tunnel_map_entry = savedRemoveVlanMap;
+            if (hadPlatform)
+            {
+                setenv("platform", originalPlatform.c_str(), 1);
+            }
+            else
+            {
+                unsetenv("platform");
+            }
+        }
+
+        void configureTunnel(bool evpn)
+        {
+            Table tunnel(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+            vector<FieldValueTuple> attrs = {{"src_ip", "10.255.36.1"}};
+            if (!evpn)
+            {
+                attrs.emplace_back("dst_ip", "10.255.36.4");
+            }
+            tunnel.set("vtep350", attrs);
+            m_VxlanTunnelOrch->addExistingData(&tunnel);
+            static_cast<Orch*>(m_VxlanTunnelOrch)->doTask();
+
+            if (evpn)
+            {
+                nvoOrch = make_unique<EvpnNvoOrch>(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
+                gDirectory.set(nvoOrch.get());
+                Table nvo(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
+                nvo.set("nvo350", {{"source_vtep", "vtep350"}});
+                nvoOrch->addExistingData(&nvo);
+                static_cast<Orch*>(nvoOrch.get())->doTask();
+            }
+        }
+
+        bool changeMap(const string& op)
+        {
+            auto* consumer = static_cast<Consumer*>(mapOrch->getExecutor(APP_VXLAN_TUNNEL_MAP_TABLE_NAME));
+            vector<FieldValueTuple> attrs;
+            if (op == SET_COMMAND)
+            {
+                attrs = {{"vni", "19010"}, {"vlan", "Vlan3910"}};
+            }
+            consumer->addToSync({{mapKey, op, attrs}});
+            static_cast<Orch*>(mapOrch.get())->doTask();
+            return consumer->m_toSync.empty();
+        }
+
+        void createVrf()
+        {
+            Table vrf(m_app_db.get(), APP_VRF_TABLE_NAME);
+            vrf.set("Vrf350", {{"v4", "true"}});
+            gVrfOrch->addExistingData(&vrf);
+            static_cast<Orch*>(gVrfOrch)->doTask();
+            ASSERT_TRUE(gVrfOrch->isVRFexists("Vrf350"));
+        }
+
+        Consumer& vrfMapConsumer(VxlanVrfMapOrch& vrfMap)
+        {
+            return *static_cast<Consumer*>(vrfMap.getExecutor(APP_VXLAN_VRF_TABLE_NAME));
+        }
+
+        bool changeVrfMap(VxlanVrfMapOrch& vrfMap, const string& op)
+        {
+            auto& consumer = vrfMapConsumer(vrfMap);
+            vector<FieldValueTuple> attrs;
+            if (op == SET_COMMAND)
+            {
+                attrs = {{"vni", "19010"}, {"vrf", "Vrf350"}};
+            }
+            consumer.addToSync({{"vtep350:evpn_map_19010_Vrf350", op, attrs}});
+            static_cast<Orch*>(&vrfMap)->doTask();
+            return consumer.m_toSync.empty();
+        }
+
+        void checkVrfPromotionRetry(int32_t failedType, size_t successfulEntries)
+        {
+            configureTunnel(true);
+            ASSERT_TRUE(changeMap(SET_COMMAND));
+            ASSERT_EQ(vlanMapCreates.size(), 2u);
+            createVrf();
+            const auto initialRefs = gVrfOrch->getVrfRefCount("Vrf350");
+
+            VxlanVrfMapOrch vrfMap(m_app_db.get(), APP_VXLAN_VRF_TABLE_NAME);
+            failMapType = failedType;
+            EXPECT_FALSE(changeVrfMap(vrfMap, SET_COMMAND));
+            EXPECT_FALSE(gVrfOrch->isL3VniVlan(19010));
+            EXPECT_EQ(vlanMapCreates.size(), 2u + successfulEntries);
+            EXPECT_EQ(gVrfOrch->getVrfRefCount("Vrf350"), initialRefs + static_cast<int>(successfulEntries));
+            EXPECT_THAT(vlanMapRemoves, ::testing::UnorderedElementsAre(vlanMapCreates[0].id, vlanMapCreates[1].id));
+
+            // The pending SET must keep its successful entry even if another try fails.
+            static_cast<Orch*>(&vrfMap)->doTask();
+            EXPECT_FALSE(vrfMapConsumer(vrfMap).m_toSync.empty());
+            EXPECT_EQ(vlanMapCreates.size(), 2u + successfulEntries);
+            EXPECT_EQ(gVrfOrch->getVrfRefCount("Vrf350"), initialRefs + static_cast<int>(successfulEntries));
+            failMapType = -1;
+            static_cast<Orch*>(&vrfMap)->doTask();
+            ASSERT_TRUE(vrfMapConsumer(vrfMap).m_toSync.empty());
+            EXPECT_TRUE(gVrfOrch->isL3VniVlan(19010));
+            EXPECT_EQ(gVrfOrch->getVrfRefCount("Vrf350"), initialRefs + 2);
+            ASSERT_EQ(vlanMapCreates.size(), 4u);
+            EXPECT_EQ(vlanMapCreates[2].type, SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+            EXPECT_EQ(vlanMapCreates[3].type, SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID);
+            EXPECT_EQ(vlanMapRemoves.size(), 2u);
+
+            EXPECT_TRUE(changeVrfMap(vrfMap, DEL_COMMAND));
+            EXPECT_EQ(gVrfOrch->getVrfRefCount("Vrf350"), initialRefs);
+            checkVlanPair(4);
+        }
+
+        void checkVlanPair(size_t offset = 0)
+        {
+            ASSERT_EQ(vlanMapCreates.size(), offset + 2);
+            const auto& decap = vlanMapCreates[offset];
+            const auto& encap = vlanMapCreates[offset + 1];
+            auto* tunnel = m_VxlanTunnelOrch->getVxlanTunnel("vtep350");
+            EXPECT_EQ(decap.type, SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+            EXPECT_EQ(decap.map, tunnel->getDecapMapId(TUNNEL_MAP_T_VLAN));
+            EXPECT_EQ(decap.vni, 19010u);
+            EXPECT_EQ(decap.vlan, 3910u);
+            EXPECT_EQ(encap.type, SAI_TUNNEL_MAP_TYPE_VLAN_ID_TO_VNI);
+            EXPECT_EQ(encap.map, tunnel->getEncapMapId(TUNNEL_MAP_T_VLAN));
+            EXPECT_EQ(encap.vni, 19010u);
+            EXPECT_EQ(encap.vlan, 3910u);
+        }
+    };
+
+    TEST_F(VxlanVlanMapTest, EvpnAddsAndRemovesBothDirections)
+    {
+        configureTunnel(true);
+        ASSERT_NE(nvoOrch->getEVPNVtep(), nullptr);
+        ASSERT_TRUE(changeMap(SET_COMMAND));
+        checkVlanPair();
+        ASSERT_EQ(vlanMapCreates.size(), 2u);
+        EXPECT_TRUE(changeMap(DEL_COMMAND));
+        EXPECT_THAT(vlanMapRemoves, ::testing::UnorderedElementsAre(vlanMapCreates[0].id, vlanMapCreates[1].id));
+    }
+
+    TEST_F(VxlanVlanMapTest, StaticMapRetriesEncapWithoutDuplicatingDecap)
+    {
+        configureTunnel(false);
+        failMapType = SAI_TUNNEL_MAP_TYPE_VLAN_ID_TO_VNI;
+        EXPECT_FALSE(changeMap(SET_COMMAND));
+        ASSERT_EQ(vlanMapCreates.size(), 1u);
+        failMapType = -1;
+        EXPECT_TRUE(changeMap(SET_COMMAND));
+        checkVlanPair();
+        EXPECT_EQ(m_VxlanTunnelOrch->getVxlanTunnel("vtep350")->vlan_vrf_vni_count, 1u);
+        EXPECT_TRUE(changeMap(DEL_COMMAND));
+        EXPECT_EQ(vlanMapRemoves.size(), 2u);
+    }
+
+    TEST_F(VxlanVlanMapTest, BroadcomKeepsDecapDrivenMapping)
+    {
+        setenv("platform", "broadcom", 1);
+        configureTunnel(true);
+        ASSERT_TRUE(changeMap(SET_COMMAND));
+        ASSERT_EQ(vlanMapCreates.size(), 1u);
+        EXPECT_EQ(vlanMapCreates.front().type, SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+        EXPECT_TRUE(changeMap(DEL_COMMAND));
+        EXPECT_THAT(vlanMapRemoves, ::testing::ElementsAre(vlanMapCreates.front().id));
+    }
+
+    TEST_F(VxlanVlanMapTest, VrfPromotionAndDemotionSwapBothMapEntries)
+    {
+        configureTunnel(true);
+        ASSERT_TRUE(changeMap(SET_COMMAND));
+        checkVlanPair();
+        ASSERT_EQ(vlanMapCreates.size(), 2u);
+
+        createVrf();
+        VxlanVrfMapOrch vrfMap(m_app_db.get(), APP_VXLAN_VRF_TABLE_NAME);
+        ASSERT_TRUE(changeVrfMap(vrfMap, SET_COMMAND));
+        EXPECT_THAT(vlanMapRemoves, ::testing::UnorderedElementsAre(vlanMapCreates[0].id, vlanMapCreates[1].id));
+        ASSERT_EQ(vlanMapCreates.size(), 4u);
+        EXPECT_EQ(vlanMapCreates[2].type, SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI);
+        EXPECT_EQ(vlanMapCreates[3].type, SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID);
+
+        ASSERT_TRUE(changeVrfMap(vrfMap, DEL_COMMAND));
+        checkVlanPair(4);
+    }
+
+    TEST_F(VxlanVlanMapTest, VrfPromotionRetriesFailedEncapCreate)
+    {
+        checkVrfPromotionRetry(SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI, 0);
+    }
+
+    TEST_F(VxlanVlanMapTest, VrfPromotionRetriesFailedDecapCreate)
+    {
+        checkVrfPromotionRetry(SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID, 1);
+    }
+
+    TEST_F(VxlanVlanMapTest, VrfDemotionRetriesVlanRestoreAfterVrfDeletion)
+    {
+        configureTunnel(true);
+        ASSERT_TRUE(changeMap(SET_COMMAND));
+        createVrf();
+        VxlanVrfMapOrch vrfMap(m_app_db.get(), APP_VXLAN_VRF_TABLE_NAME);
+        ASSERT_TRUE(changeVrfMap(vrfMap, SET_COMMAND));
+
+        failMapType = SAI_TUNNEL_MAP_TYPE_VLAN_ID_TO_VNI;
+        EXPECT_FALSE(changeVrfMap(vrfMap, DEL_COMMAND));
+        ASSERT_EQ(vlanMapCreates.size(), 5u);
+        EXPECT_EQ(vlanMapCreates.back().type, SAI_TUNNEL_MAP_TYPE_VNI_TO_VLAN_ID);
+        EXPECT_EQ(vlanMapRemoves.size(), 4u);
+        EXPECT_EQ(gVrfOrch->getVrfRefCount("Vrf350"), 0);
+
+        auto* vrfConsumer = static_cast<Consumer*>(gVrfOrch->getExecutor(APP_VRF_TABLE_NAME));
+        vrfConsumer->addToSync({{"Vrf350", DEL_COMMAND, {}}});
+        static_cast<Orch*>(gVrfOrch)->doTask();
+        ASSERT_FALSE(gVrfOrch->isVRFexists("Vrf350"));
+
+        failMapType = -1;
+        static_cast<Orch*>(&vrfMap)->doTask();
+        EXPECT_TRUE(vrfMapConsumer(vrfMap).m_toSync.empty());
+        EXPECT_FALSE(vrfMap.isVrfMapExists("vtep350:evpn_map_19010_Vrf350"));
+        EXPECT_EQ(vlanMapRemoves.size(), 4u);
+        checkVlanPair(4);
     }
 
 } // namespace vxlanorch_test
