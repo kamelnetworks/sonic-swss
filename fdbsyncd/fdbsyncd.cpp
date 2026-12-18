@@ -93,7 +93,7 @@ int main(int argc, char **argv)
                 SWSS_LOG_ERROR("Error in RTM_GETNEXTHOP dump");
             }
 
-            netlink.dumpRequest(RTM_GETNEIGH);
+            sync.dumpBridgeFdb();
 
             s.addSelectable(sync.getFdbStateTable());
             s.addSelectable(sync.getMclagRemoteFdbStateTable());
@@ -151,9 +151,8 @@ int main(int argc, char **argv)
                     {
                         if (sync.getRestartAssist()->checkReconcileTimer(temps))
                         {
-                            sync.m_reconcileDone = true;
                             sync.getRestartAssist()->stopReconcileTimer(s);
-                            sync.getRestartAssist()->reconcile();
+                            sync.reconcileWarmRestart(netlink);
                             SWSS_LOG_NOTICE("VXLAN FDB VNI Reconcillation Complete");
                         }
                     }

@@ -58,6 +58,9 @@ public:
 
     bool isIntfRestoreDone();
 
+    void dumpBridgeFdb();
+    void reconcileWarmRestart(Selectable &live);
+
     AppRestartAssist *getRestartAssist()
     {
         return m_AppRestartAssist;
@@ -91,6 +94,10 @@ public:
 private:
     bool m_isFdbProtoSupported = false;
     bool checkFdbProtoSupport();
+    bool dumpBridgeFdb(struct nl_sock *sock, bool refreshWarmCache = false);
+    void reconcileWarmRestart(struct nl_sock *sock, Selectable &live);
+    void trackKeptEntry(const std::string &tableName, const std::string &key,
+                        const std::vector<FieldValueTuple> &fvVector);
     static bool parseFdbStateKey(
         const std::string &key,
         std::string &vlanName,

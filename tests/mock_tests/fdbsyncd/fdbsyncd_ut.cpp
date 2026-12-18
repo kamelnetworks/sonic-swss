@@ -1,9 +1,17 @@
 #include "redisutility.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include "selectableevent.h"
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <linux/nexthop.h>
 #include <net/if.h>
+#include <netlink/handlers.h>
+#include <netlink/msg.h>
+#include <netlink/socket.h>
+#include "netdispatcher.h"
 #include "mock_table.h"
 #define private public
 #include "fdbsyncd/neighbour.h"
@@ -46,7 +54,6 @@ class MockFdbSync : public FdbSync
 public:
     MockFdbSync(RedisPipeline *m_pipeline, DBConnector *m_stateDb, DBConnector *m_configDb ) : FdbSync(m_pipeline, m_stateDb, m_configDb)
     {
-        m_AppRestartAssist = NULL;
         m_intf_info[142] = {"Vxlan-10", 5002};
         m_intf_info[143] = {"Vxlan-20", 5003};
         m_intf_info[144] = {"Vxlan-30", 5004};
@@ -231,6 +238,517 @@ struct nlmsghdr *del_nhg_msg(int nhid)
  * End of helper functions
  * ************************
  */
+
+/*
+ * Stands in for the kernel behind a netlink socket and answers a neighbour dump the
+ * way rtnetlink does: an AF_BRIDGE request with a full ndmsg reaches rtnl_fdb_dump()
+ * and returns the bridge FDB, an AF_BRIDGE request with a bare rtgenmsg is refused
+ * with EINVAL, and any other family reaches neigh_dump_info(), which returns only the
+ * ARP/ND neighbours. The replies come in two datagrams, the second ending with
+ * NLMSG_DONE, so the reader has to follow a multipart dump. The knobs below inject
+ * the failures a real socket can report.
+ */
+namespace fake_kernel
+{
+    std::vector<struct nlmsghdr *> bridge_fdb;
+    std::vector<struct nlmsghdr *> ip_neighbours;
+    std::vector<std::string> datagrams;
+    std::vector<struct nlmsghdr> requests;
+    std::vector<int> request_families;
+    std::vector<size_t> request_lengths;
+
+    int send_error;      // libnl error returned by send() instead of answering
+    int recv_error;      // libnl error returned by recv() instead of a datagram
+    int done_error;      // errno the kernel reports in NLMSG_DONE of an accepted dump
+    bool dump_intr;      // every reply carries NLM_F_DUMP_INTR, the kernel's inconsistent-dump flag
+    size_t faulty_requests;  // dump_intr and done_error apply to this many requests, the first ones
+    size_t faulty_entries;   // a dump that dump_intr or done_error applies to returns at most this many entries
+    std::function<void(size_t)> before_reply;
+    bool reply_intr;     // the reply being built carries NLM_F_DUMP_INTR
+
+    void reset()
+    {
+        for (auto *msg : bridge_fdb)
+        {
+            free(msg);
+        }
+        for (auto *msg : ip_neighbours)
+        {
+            free(msg);
+        }
+        bridge_fdb.clear();
+        ip_neighbours.clear();
+        datagrams.clear();
+        requests.clear();
+        request_families.clear();
+        request_lengths.clear();
+        send_error = 0;
+        recv_error = 0;
+        done_error = 0;
+        dump_intr = false;
+        faulty_requests = SIZE_MAX;
+        faulty_entries = SIZE_MAX;
+        reply_intr = false;
+        before_reply = nullptr;
+    }
+
+    void append(std::string &datagram, const struct nlmsghdr *msg, const struct nlmsghdr *request)
+    {
+        // Rewritten in a copy: a std::string buffer is not guaranteed to be aligned for nlmsghdr.
+        struct nlmsghdr hdr = *msg;
+        hdr.nlmsg_flags = static_cast<__u16>(reply_intr ? NLM_F_MULTI | NLM_F_DUMP_INTR : NLM_F_MULTI);
+        hdr.nlmsg_seq = request->nlmsg_seq;
+        hdr.nlmsg_pid = request->nlmsg_pid;
+        datagram.append(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        datagram.append(reinterpret_cast<const char *>(msg) + sizeof(hdr), msg->nlmsg_len - sizeof(hdr));
+        datagram.append(NLMSG_ALIGN(msg->nlmsg_len) - msg->nlmsg_len, '\0');
+    }
+
+    void appendDone(std::string &datagram, const struct nlmsghdr *request, int error)
+    {
+        struct
+        {
+            struct nlmsghdr hdr;
+            int error;
+        } done;
+        memset(&done, 0, sizeof(done));
+        done.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(int));
+        done.hdr.nlmsg_type = NLMSG_DONE;
+        done.error = error;
+        append(datagram, &done.hdr, request);
+    }
+
+    int send(struct nl_sock *, struct nl_msg *msg)
+    {
+        struct nlmsghdr *request = nlmsg_hdr(msg);
+        size_t len = nlmsg_datalen(request);
+        int family = len > 0 ? *static_cast<unsigned char *>(nlmsg_data(request)) : AF_UNSPEC;
+
+        requests.push_back(*request);
+        request_families.push_back(family);
+        request_lengths.push_back(len);
+
+        if (send_error)
+        {
+            return send_error;
+        }
+
+        if (request->nlmsg_type != RTM_GETNEIGH || !(request->nlmsg_flags & NLM_F_DUMP))
+        {
+            return -NLE_OPNOTSUPP;
+        }
+
+        if (before_reply)
+        {
+            before_reply(requests.size());
+        }
+
+        bool faulty = requests.size() <= faulty_requests;
+        reply_intr = dump_intr && faulty;
+        const std::vector<struct nlmsghdr *> *entries = &ip_neighbours;
+        int error = faulty ? done_error : 0;
+        if (family == AF_BRIDGE)
+        {
+            entries = len < sizeof(struct ndmsg) ? nullptr : &bridge_fdb;
+            error = entries ? error : -EINVAL;
+        }
+
+        std::string first, second;
+        size_t count = entries ? entries->size() : 0;
+        if (faulty && (dump_intr || done_error))
+        {
+            count = std::min(count, faulty_entries);
+        }
+        for (size_t i = 0; i < count; i++)
+        {
+            append(i == 0 ? first : second, (*entries)[i], request);
+        }
+        appendDone(second, request, error);
+        if (!first.empty())
+        {
+            datagrams.push_back(first);
+        }
+        datagrams.push_back(second);
+        return static_cast<int>(request->nlmsg_len);
+    }
+
+    int recv(struct nl_sock *, struct sockaddr_nl *nla, unsigned char **buf, struct ucred **)
+    {
+        if (recv_error)
+        {
+            return recv_error;
+        }
+
+        if (datagrams.empty())
+        {
+            return 0;
+        }
+
+        std::string datagram = datagrams.front();
+        datagrams.erase(datagrams.begin());
+        memset(nla, 0, sizeof(*nla));
+        nla->nl_family = AF_NETLINK;
+        *buf = static_cast<unsigned char *>(malloc(datagram.size()));
+        memcpy(*buf, datagram.data(), datagram.size());
+        return static_cast<int>(datagram.size());
+    }
+
+    struct nl_sock *openSocket()
+    {
+        struct nl_sock *sock = nl_socket_alloc();
+        struct nl_cb *cb = nl_socket_get_cb(sock);
+        nl_cb_overwrite_send(cb, send);
+        nl_cb_overwrite_recv(cb, recv);
+        nl_cb_put(cb);
+        return sock;
+    }
+}
+
+struct nlmsghdr *ip_neigh_msg(int ifindex, const char *ip, swss::MacAddress lla)
+{
+    struct nlmsghdr *nlh = (struct nlmsghdr *) malloc(NLMSG_SPACE(MAX_PAYLOAD));
+    memset(nlh, 0, NLMSG_SPACE(MAX_PAYLOAD));
+    nlh->nlmsg_type = RTM_NEWNEIGH;
+    nlh->nlmsg_len = NLMSG_LENGTH(0);
+
+    struct ndmsg *ndm = (struct ndmsg *)NLMSG_DATA(nlh);
+    ndm->ndm_family = AF_INET;
+    ndm->ndm_ifindex = ifindex;
+    ndm->ndm_state = NUD_REACHABLE;
+    nlh->nlmsg_len += RTA_ALIGN(sizeof(*ndm));
+
+    struct rtattr *rta = NDA_RTA(ndm);
+    int max_len = MAX_PAYLOAD;
+
+    rta->rta_type = NDA_DST;
+    rta->rta_len = RTA_LENGTH(sizeof(in_addr_t));
+    inet_pton(AF_INET, ip, RTA_DATA(rta));
+    nlh->nlmsg_len += RTA_ALIGN(rta->rta_len);
+
+    rta = RTA_NEXT(rta, max_len);
+    rta->rta_type = NDA_LLADDR;
+    rta->rta_len = RTA_LENGTH(ETH_ALEN);
+    memcpy(RTA_DATA(rta), (void *)&lla, ETH_ALEN);
+    nlh->nlmsg_len += RTA_ALIGN(rta->rta_len);
+
+    return nlh;
+}
+
+/* Routes RTM_NEWNEIGH from NetDispatcher to an FdbSync for the lifetime of a test. */
+struct NeighDispatch
+{
+    NeighDispatch(FdbSync *sync)
+    {
+        NetDispatcher::getInstance().registerRawMessageHandler(RTM_NEWNEIGH, sync);
+        NetDispatcher::getInstance().registerRawMessageHandler(RTM_DELNEIGH, sync);
+    }
+
+    ~NeighDispatch()
+    {
+        NetDispatcher::getInstance().unregisterRawMessageHandler(RTM_NEWNEIGH);
+        NetDispatcher::getInstance().unregisterRawMessageHandler(RTM_DELNEIGH);
+    }
+};
+
+/*
+ * After a warm restart the kernel still holds the remote MACs and IMET entries, and
+ * the startup dump is their only replay. It must ask for the bridge FDB: a neighbour
+ * dump of any other family, or an AF_BRIDGE request the kernel refuses, replays none
+ * of them, and the reconcile then deletes every one as stale.
+ */
+TEST_F(FdbSyncdTest, testStartupDumpReplaysBridgeFdb)
+{
+    fake_kernel::reset();
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, "1.1.1.1", 143, 20, swss::MacAddress("00:02:03:04:05:01")));
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, "2.2.2.2", 144, 30, swss::MacAddress("00:02:03:04:05:02")));
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, "1.1.1.1", 143, 20, swss::MacAddress("00:00:00:00:00:00")));
+    fake_kernel::ip_neighbours.push_back(ip_neigh_msg(143, "10.0.0.1", swss::MacAddress("00:02:03:04:05:03")));
+
+    struct nl_sock *sock = fake_kernel::openSocket();
+    {
+        NeighDispatch dispatch(&m_mockFdbSync);
+        m_mockFdbSync.dumpBridgeFdb(sock);
+    }
+    nl_socket_free(sock);
+
+    ASSERT_EQ(fake_kernel::requests.size(), 1u);
+    EXPECT_EQ(fake_kernel::requests[0].nlmsg_type, RTM_GETNEIGH);
+    EXPECT_EQ(fake_kernel::requests[0].nlmsg_flags & NLM_F_DUMP, NLM_F_DUMP);
+    EXPECT_EQ(fake_kernel::request_families[0], AF_BRIDGE);
+    EXPECT_GE(fake_kernel::request_lengths[0], sizeof(struct ndmsg));
+    EXPECT_TRUE(fake_kernel::datagrams.empty());
+    fake_kernel::reset();
+
+    Table vxlan_fdb_table(m_appDb.get(), "VXLAN_FDB_TABLE");
+    Table vxlan_remote_vni_table(m_appDb.get(), "VXLAN_REMOTE_VNI_TABLE");
+    std::vector<FieldValueTuple> fieldValues;
+
+    ASSERT_TRUE(vxlan_fdb_table.get("Vlan20:00:02:03:04:05:01", fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "1.1.1.1");
+    ASSERT_TRUE(vxlan_fdb_table.get("Vlan30:00:02:03:04:05:02", fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "2.2.2.2");
+    ASSERT_TRUE(vxlan_remote_vni_table.get("Vlan20:1.1.1.1", fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "vni", true).get(), "5003");
+}
+
+/*
+ * A warm restart replays remote MACs that APPL_DB already holds. The replay must
+ * only mark them unchanged in the reconcile cache: deleting them from APPL_DB on the
+ * way removes them for good, since an unchanged entry is not set again.
+ */
+TEST_F(FdbSyncdTest, testWarmReplayKeepsRemoteMac)
+{
+    Table vxlan_fdb_table(m_appDb.get(), "VXLAN_FDB_TABLE");
+    vxlan_fdb_table.set("Vlan20:00:02:03:04:05:01", { { "remote_vtep", "1.1.1.1" },
+                                                      { "type", "dynamic" }, { "vni", "5003" } });
+
+    auto *assist = m_mockFdbSync.getRestartAssist();
+    assist->m_warmStartInProgress = true;
+    assist->readTablesToMap();
+
+    /* The second replay finds the MAC already tracked, as a repeated dump or event would. */
+    struct nlmsghdr *nlmsg = mac_route_msg(true, 0, "1.1.1.1", 143, 20, swss::MacAddress("00:02:03:04:05:01"));
+    m_mockFdbSync.onMsgRaw(nlmsg);
+    m_mockFdbSync.onMsgRaw(nlmsg);
+    free(nlmsg);
+
+    assist->reconcile();
+
+    std::vector<FieldValueTuple> fieldValues;
+    ASSERT_TRUE(vxlan_fdb_table.get("Vlan20:00:02:03:04:05:01", fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "1.1.1.1");
+}
+
+/* A socket that cannot send or read the dump is fatal: without the replay, a warm reconcile loses every entry. */
+TEST_F(FdbSyncdTest, testBridgeFdbDumpSocketFailureThrows)
+{
+    fake_kernel::reset();
+    fake_kernel::send_error = -NLE_BAD_SOCK;
+    struct nl_sock *sock = fake_kernel::openSocket();
+    EXPECT_THROW(m_mockFdbSync.dumpBridgeFdb(sock), std::runtime_error);
+    nl_socket_free(sock);
+    EXPECT_EQ(fake_kernel::requests.size(), 1u);
+    EXPECT_TRUE(fake_kernel::datagrams.empty());
+
+    fake_kernel::reset();
+    fake_kernel::recv_error = -NLE_NOMEM;
+    sock = fake_kernel::openSocket();
+    EXPECT_THROW(m_mockFdbSync.dumpBridgeFdb(sock), std::runtime_error);
+    nl_socket_free(sock);
+    EXPECT_EQ(fake_kernel::requests.size(), 1u);
+    fake_kernel::reset();
+}
+
+/*
+ * The event fd makes the production drain path observe notifications independently
+ * of the socket supplying dump replies.
+ */
+class QueuedNeighEvents : public SelectableEvent
+{
+public:
+    explicit QueuedNeighEvents(FdbSync &sync) : m_sync(sync) {}
+
+    void enqueue(struct nlmsghdr *msg)
+    {
+        m_events.emplace_back(msg, free);
+        notify();
+    }
+
+    uint64_t readData() override
+    {
+        auto count = SelectableEvent::readData();
+        for (const auto &event : m_events)
+        {
+            m_sync.onMsgRaw(event.get());
+        }
+        m_events.clear();
+        return count;
+    }
+
+private:
+    FdbSync &m_sync;
+    std::vector<std::unique_ptr<struct nlmsghdr, decltype(&free)>> m_events;
+};
+
+static void dumpPair(const char *vtep, const char *mac)
+{
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, vtep, 143, 20, MacAddress(mac)));
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, vtep, 143, 20, MacAddress("00:00:00:00:00:00")));
+}
+
+static void queueWithdrawal(QueuedNeighEvents &live, const char *vtep, const char *mac)
+{
+    live.enqueue(mac_route_msg(false, 0, vtep, 143, 20, MacAddress(mac)));
+    live.enqueue(mac_route_msg(false, 0, vtep, 143, 20, MacAddress("00:00:00:00:00:00")));
+}
+
+TEST_F(FdbSyncdTest, testWarmReconcileCommitsOnlyCompleteSnapshotAndQueuedEvents)
+{
+    Table fdb(m_appDb.get(), "VXLAN_FDB_TABLE");
+    Table vni(m_appDb.get(), "VXLAN_REMOTE_VNI_TABLE");
+    const char *const late = "00:02:03:04:05:01";
+    const char *const absent = "00:02:03:04:05:02";
+    const char *const interrupted = "00:02:03:04:05:03";
+    const char *const queued = "00:02:03:04:05:04";
+    auto seedPair = [&](const char *vtep, const char *mac) {
+        fdb.set(std::string("Vlan20:") + mac, {{"remote_vtep", vtep}, {"type", "dynamic"}, {"vni", "5003"}});
+        vni.set(std::string("Vlan20:") + vtep, {{"vni", "5003"}});
+    };
+    seedPair("1.1.1.1", late);
+    seedPair("2.2.2.2", absent);
+    seedPair("3.3.3.3", interrupted);
+    seedPair("4.4.4.4", queued);
+
+    auto *assist = m_mockFdbSync.getRestartAssist();
+    assist->m_warmStartInProgress = true;
+    assist->readTablesToMap();
+    QueuedNeighEvents live(m_mockFdbSync);
+    NeighDispatch dispatch(&m_mockFdbSync);
+    std::unique_ptr<struct nl_sock, decltype(&nl_socket_free)> sock(fake_kernel::openSocket(), nl_socket_free);
+
+    fake_kernel::reset();
+    fake_kernel::done_error = -EBUSY;
+    EXPECT_FALSE(m_mockFdbSync.dumpBridgeFdb(sock.get()));
+    EXPECT_EQ(assist->getCacheEntryState(assist->appTableCacheMap.at("VXLAN_FDB_TABLE").at(std::string("Vlan20:") + absent)),
+              AppRestartAssist::STALE);
+    EXPECT_EQ(assist->getCacheEntryState(assist->appTableCacheMap.at("VXLAN_REMOTE_VNI_TABLE").at("Vlan20:2.2.2.2")),
+              AppRestartAssist::STALE);
+
+    fake_kernel::reset();
+    dumpPair("2.2.2.2", absent);
+    EXPECT_TRUE(m_mockFdbSync.dumpBridgeFdb(sock.get()));
+    EXPECT_EQ(m_mockFdbSync.m_imet_route.count("Vlan20:2.2.2.2"), 1u);
+
+    fake_kernel::reset();
+    fake_kernel::dump_intr = true;
+    fake_kernel::faulty_requests = 1;
+    dumpPair("3.3.3.3", interrupted);
+    fake_kernel::before_reply = [&](size_t attempt) {
+        if (attempt != 2)
+            return;
+        // The withdrawal took effect between attempts. There is no replay of it in the retry.
+        EXPECT_EQ(m_mockFdbSync.m_mac.count(std::string("Vlan20:") + interrupted), 0u);
+        EXPECT_EQ(m_mockFdbSync.m_imet_route.count("Vlan20:3.3.3.3"), 0u);
+        for (auto *msg : fake_kernel::bridge_fdb)
+            free(msg);
+        fake_kernel::bridge_fdb.clear();
+        dumpPair("1.1.1.1", late);
+        dumpPair("4.4.4.4", queued);
+        // This withdrawal is newer than the retry snapshot. Both deletes must win before commit.
+        queueWithdrawal(live, "4.4.4.4", queued);
+    };
+    m_mockFdbSync.reconcileWarmRestart(sock.get(), live);
+    EXPECT_EQ(fake_kernel::requests.size(), 2u);
+    fake_kernel::reset();
+
+    std::vector<FieldValueTuple> fields;
+    EXPECT_TRUE(fdb.get(std::string("Vlan20:") + late, fields));
+    EXPECT_TRUE(vni.get("Vlan20:1.1.1.1", fields));
+    for (const char *mac : {absent, interrupted, queued})
+        EXPECT_FALSE(fdb.get(std::string("Vlan20:") + mac, fields));
+    for (const char *vtep : {"2.2.2.2", "3.3.3.3", "4.4.4.4"})
+        EXPECT_FALSE(vni.get(std::string("Vlan20:") + vtep, fields));
+}
+
+TEST_F(FdbSyncdTest, testIncompleteFinalDumpKeepsUnconfirmedEntriesButAppliesWithdrawals)
+{
+    Table fdb(m_appDb.get(), "VXLAN_FDB_TABLE");
+    Table vni(m_appDb.get(), "VXLAN_REMOTE_VNI_TABLE");
+    const char *const retained = "00:02:03:04:05:01";
+    const char *const withdrawn = "00:02:03:04:05:02";
+    fdb.set(std::string("Vlan20:") + retained, {{"remote_vtep", "1.1.1.1"}, {"type", "dynamic"}, {"vni", "5003"}});
+    fdb.set(std::string("Vlan20:") + withdrawn, {{"remote_vtep", "2.2.2.2"}, {"type", "dynamic"}, {"vni", "5003"}});
+    vni.set("Vlan20:1.1.1.1", {{"vni", "5003"}});
+    vni.set("Vlan20:2.2.2.2", {{"vni", "5003"}});
+
+    auto *assist = m_mockFdbSync.getRestartAssist();
+    assist->m_warmStartInProgress = true;
+    assist->readTablesToMap();
+    QueuedNeighEvents live(m_mockFdbSync);
+    NeighDispatch dispatch(&m_mockFdbSync);
+    fake_kernel::reset();
+    fake_kernel::done_error = -ENODEV;
+    dumpPair("3.3.3.3", "00:02:03:04:05:03");
+    fake_kernel::before_reply = [&](size_t attempt) {
+        if (attempt == 2)
+            queueWithdrawal(live, "2.2.2.2", withdrawn);
+    };
+    std::unique_ptr<struct nl_sock, decltype(&nl_socket_free)> sock(fake_kernel::openSocket(), nl_socket_free);
+    m_mockFdbSync.reconcileWarmRestart(sock.get(), live);
+    EXPECT_EQ(fake_kernel::requests.size(), 3u);
+    fake_kernel::reset();
+
+    std::vector<FieldValueTuple> fields;
+    EXPECT_TRUE(fdb.get(std::string("Vlan20:") + retained, fields));
+    EXPECT_TRUE(vni.get("Vlan20:1.1.1.1", fields));
+    EXPECT_FALSE(fdb.get(std::string("Vlan20:") + withdrawn, fields));
+    EXPECT_FALSE(vni.get("Vlan20:2.2.2.2", fields));
+    EXPECT_FALSE(fdb.get("Vlan20:00:02:03:04:05:03", fields));
+    EXPECT_FALSE(vni.get("Vlan20:3.3.3.3", fields));
+
+    queueWithdrawal(live, "1.1.1.1", retained);
+    live.readData();
+    EXPECT_FALSE(fdb.get(std::string("Vlan20:") + retained, fields));
+    EXPECT_FALSE(vni.get("Vlan20:1.1.1.1", fields));
+}
+
+TEST_F(FdbSyncdTest, testColdBridgeDumpRetriesAndDiscardsIncompleteAttempts)
+{
+    fake_kernel::reset();
+    fake_kernel::done_error = -EBUSY;
+    fake_kernel::faulty_requests = 1;
+    dumpPair("3.3.3.3", "00:02:03:04:05:03");
+    fake_kernel::before_reply = [&](size_t attempt) {
+        if (attempt != 2)
+            return;
+        for (auto *msg : fake_kernel::bridge_fdb)
+            free(msg);
+        fake_kernel::bridge_fdb.clear();
+        dumpPair("1.1.1.1", "00:02:03:04:05:01");
+    };
+    NeighDispatch dispatch(&m_mockFdbSync);
+    std::unique_ptr<struct nl_sock, decltype(&nl_socket_free)> sock(fake_kernel::openSocket(), nl_socket_free);
+    EXPECT_TRUE(m_mockFdbSync.dumpBridgeFdb(sock.get()));
+    EXPECT_EQ(fake_kernel::requests.size(), 2u);
+    fake_kernel::reset();
+
+    Table fdb(m_appDb.get(), "VXLAN_FDB_TABLE");
+    Table vni(m_appDb.get(), "VXLAN_REMOTE_VNI_TABLE");
+    std::vector<FieldValueTuple> fields;
+    EXPECT_TRUE(fdb.get("Vlan20:00:02:03:04:05:01", fields));
+    EXPECT_TRUE(vni.get("Vlan20:1.1.1.1", fields));
+    EXPECT_FALSE(fdb.get("Vlan20:00:02:03:04:05:03", fields));
+    EXPECT_FALSE(vni.get("Vlan20:3.3.3.3", fields));
+}
+
+/*
+ * Outside a warm restart, a MAC whose destination type changes is deleted before it
+ * is set again, so the fields of its old destination do not stay in the APPL_DB hash.
+ */
+TEST_F(FdbSyncdTest, testMacDestinationChangeDropsOldFields)
+{
+    const std::string key = "Vlan20:00:02:03:04:05:01";
+    Table vxlan_fdb_table(m_appDb.get(), "VXLAN_FDB_TABLE");
+    std::vector<FieldValueTuple> fieldValues;
+
+    struct nlmsghdr *nlmsg = mac_route_msg(true, 0, "1.1.1.1", 143, 20, swss::MacAddress("00:02:03:04:05:01"));
+    m_mockFdbSync.onMsgRaw(nlmsg);
+    free(nlmsg);
+    ASSERT_TRUE(vxlan_fdb_table.get(key, fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "1.1.1.1");
+
+    m_mockFdbSync.macAddVxlan(key, nullptr, "dynamic", 5003, "PortChannel1", "0", FdbDest::IFNAME, RTPROT_UNSPEC);
+    ASSERT_TRUE(vxlan_fdb_table.get(key, fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "ifname", true).get(), "PortChannel1");
+    EXPECT_FALSE(swss::fvsGetValue(fieldValues, "remote_vtep", true));
+
+    nlmsg = mac_route_msg(true, 0, "2.2.2.2", 143, 20, swss::MacAddress("00:02:03:04:05:01"));
+    m_mockFdbSync.onMsgRaw(nlmsg);
+    free(nlmsg);
+    ASSERT_TRUE(vxlan_fdb_table.get(key, fieldValues));
+    EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "2.2.2.2");
+    EXPECT_FALSE(swss::fvsGetValue(fieldValues, "ifname", true));
+}
 
 TEST_F(FdbSyncdTest, testaddNhgMacRoute)
 {
@@ -679,7 +1197,6 @@ public:
     MockFdbSyncEvpnMh(RedisPipeline *m_pipeline, DBConnector *m_stateDb, DBConnector *m_configDb)
         : FdbSync(m_pipeline, m_stateDb, m_configDb)
     {
-        m_AppRestartAssist = NULL;
         // Setup VXLAN interfaces for testing
         m_intf_info[100] = {"Vxlan-100", 10100};
         m_intf_info[200] = {"Vxlan-200", 10200};

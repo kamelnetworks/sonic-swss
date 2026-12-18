@@ -74,9 +74,13 @@ AppRestartAssist::~AppRestartAssist()
     }
 }
 
-void AppRestartAssist::registerAppTable(const std::string &tableName, ProducerStateTable *psTable)
+void AppRestartAssist::registerAppTable(const std::string &tableName, ProducerStateTable *psTable, bool replaceFields)
 {
     m_psTables[tableName]  = psTable;
+    if (replaceFields)
+    {
+        m_replaceFieldsTables.insert(tableName);
+    }
 
     // Clear the producerstate table to make sure no pending data for the AppTable
     if (m_warmStartInProgress)
@@ -128,8 +132,9 @@ void AppRestartAssist::warmStartDisabled()
 }
 
 // Read table(s) from APPDB and append stale flag then insert to cachemap
-void AppRestartAssist::readTablesToMap()
+void AppRestartAssist::readTablesToMap(bool markRestored)
 {
+    appTableCacheMap.clear();
     vector<string> keys;
 
     for (auto it = m_appTables.begin(); it != m_appTables.end(); it++)
@@ -158,7 +163,10 @@ void AppRestartAssist::readTablesToMap()
             // insert to the cache map
             appTableCacheMap[it->first][key] = fv;
         }
-        WarmStart::setWarmStartState(m_appName, WarmStart::RESTORED);
+        if (markRestored)
+        {
+            WarmStart::setWarmStartState(m_appName, WarmStart::RESTORED);
+        }
         SWSS_LOG_NOTICE("Restored appDB table to %s internal cache map", (it->first).c_str());
     }
     return;
@@ -222,9 +230,11 @@ void AppRestartAssist::insertToMap(string tableName, string key, vector<FieldVal
              *    - The correct logic should be: set the state to same only if the state is not NEW
              * This is a very rare case because in most of times the entry won't be updated for multiple times
              */
-            if (state == NEW)
+            if (state == NEW || state == DELETE)
             {
-                SWSS_LOG_NOTICE("%s, found key: %s, it has been updated for the second time, keep state as NEW",
+                // A delete followed by a re-add may refer to a key never written to APPL_DB.
+                setCacheEntryState(found->second, NEW);
+                SWSS_LOG_NOTICE("%s, found key: %s, write the updated or re-added entry",
                                 tableName.c_str(), key.c_str());
             }
             else
@@ -245,6 +255,55 @@ void AppRestartAssist::insertToMap(string tableName, string key, vector<FieldVal
         appTableCacheMap[tableName][key] = fvVector;
     }
     return;
+}
+
+/*
+ * An application whose replay stopped early cannot tell a STALE entry that is gone
+ * from one it never replayed, so the reconcile keeps them all.
+ */
+void AppRestartAssist::keepStaleEntries(const KeptEntryHandler &onKept)
+{
+    for (auto &table : appTableCacheMap)
+    {
+        size_t kept = 0;
+        for (auto &entry : table.second)
+        {
+            if (getCacheEntryState(entry.second) == STALE)
+            {
+                setCacheEntryState(entry.second, SAME);
+                kept++;
+                if (onKept)
+                {
+                    // the cache-state field is the last one
+                    vector<FieldValueTuple> fvVector(entry.second.begin(), entry.second.end() - 1);
+                    onKept(table.first, entry.first, fvVector);
+                }
+            }
+        }
+        SWSS_LOG_NOTICE("%s: keeping %zu stale entries", table.first.c_str(), kept);
+    }
+}
+
+// True when the APPL_DB entry of key has a field that fvVector does not set.
+bool AppRestartAssist::dropsAppDbField(const string &tableName, const string &key,
+                                       const vector<FieldValueTuple> &fvVector)
+{
+    auto table = m_appTables.find(tableName);
+    vector<FieldValueTuple> current;
+    if (table == m_appTables.end() || !table->second->get(key, current))
+    {
+        return false;
+    }
+
+    for (auto const &fv : current)
+    {
+        auto same = [&fv](const FieldValueTuple &n) { return fvField(n) == fvField(fv); };
+        if (std::find_if(fvVector.begin(), fvVector.end(), same) == fvVector.end())
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /*
@@ -289,6 +348,13 @@ void AppRestartAssist::reconcile()
 
                 //add to appDB, exclude the state
                 it->second.pop_back();
+                if (m_replaceFieldsTables.count(tableName) &&
+                    dropsAppDbField(tableName, it->first, it->second))
+                {
+                    SWSS_LOG_NOTICE("%s NEW, key: %s replaces the APPL_DB entry",
+                            tableName.c_str(), it->first.c_str());
+                    m_psTables[tableName]->del(it->first);
+                }
                 m_psTables[tableName]->set(it->first, it->second);
             }
             else
