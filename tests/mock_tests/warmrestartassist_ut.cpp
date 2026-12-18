@@ -94,6 +94,21 @@ namespace warmrestartassist_test
         ASSERT_EQ(fvValue(fvVector[0]), "value5b");
     }
 
+    TEST_F(WarmrestartassistTest, readdDeletedNewEntryBeforeReconcile)
+    {
+        appRestartAssist->readTablesToMap();
+        const vector<FieldValueTuple> fields = {{"field", "new"}};
+        appRestartAssist->insertToMap(APP_WRA_TEST_TABLE_NAME, "new", fields, false);
+        appRestartAssist->insertToMap(APP_WRA_TEST_TABLE_NAME, "new", {}, true);
+        appRestartAssist->insertToMap(APP_WRA_TEST_TABLE_NAME, "new", fields, false);
+        appRestartAssist->reconcile();
+
+        Table table(m_app_db.get(), APP_WRA_TEST_TABLE_NAME);
+        vector<FieldValueTuple> actual;
+        ASSERT_TRUE(table.get("new", actual));
+        EXPECT_EQ(actual, fields);
+    }
+
     /* keepStaleEntries() reports each entry it keeps, with its fields and without the cache state. */
     TEST_F(WarmrestartassistTest, keepStaleEntriesReportsKeptEntriesTest)
     {

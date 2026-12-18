@@ -81,7 +81,7 @@ public:
     void startReconcileTimer(Select &s);
     void stopReconcileTimer(Select &s);
     bool checkReconcileTimer(Selectable *s);
-    void readTablesToMap(void);
+    void readTablesToMap(bool markRestored = true);
     void appDataReplayed(void);
     void warmStartDisabled(void);
     void insertToMap(std::string tableName, std::string key, std::vector<FieldValueTuple> fvVector, bool delete_key);

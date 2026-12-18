@@ -44,7 +44,7 @@ void AppRestartAssist::appDataReplayed()
 {
 }
 
-void AppRestartAssist::readTablesToMap()
+void AppRestartAssist::readTablesToMap(bool)
 {
 }
 

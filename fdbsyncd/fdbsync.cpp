@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <memory>
 #include <cstring>
+#include <poll.h>
 #include <netinet/in.h>
 #include <linux/nexthop.h>
 #include <netlink/route/link.h>
@@ -191,9 +192,14 @@ namespace
 
 const int BRIDGE_FDB_DUMP_ATTEMPTS = 3;
 
-int dispatchFdbDumpReply(struct nl_msg *msg, void *)
+using NetlinkMessages = vector<unique_ptr<struct nl_msg, decltype(&nlmsg_free)>>;
+using NetlinkSocket = unique_ptr<struct nl_sock, decltype(&nl_socket_free)>;
+
+int stageFdbDumpReply(struct nl_msg *msg, void *arg)
 {
-    NetDispatcher::getInstance().onNetlinkMessage(msg);
+    auto &messages = *static_cast<NetlinkMessages *>(arg);
+    messages.emplace_back(msg, nlmsg_free);
+    nlmsg_get(msg);
     return NL_OK;
 }
 
@@ -201,6 +207,8 @@ int readFdbDumpDone(struct nl_msg *msg, void *arg)
 {
     struct nlmsghdr *hdr = nlmsg_hdr(msg);
 
+    auto &error = *static_cast<int *>(arg);
+    error = 0;
     if (nlmsg_datalen(hdr) >= static_cast<int>(sizeof(int)))
     {
         memcpy(arg, nlmsg_data(hdr), sizeof(int));
@@ -208,19 +216,9 @@ int readFdbDumpDone(struct nl_msg *msg, void *arg)
     return NL_STOP;
 }
 
-}
-
-/*
- * Remote MACs and IMET routes exist in the kernel as bridge FDB entries, which are
- * AF_BRIDGE neighbours served by rtnl_fdb_dump(). A neighbour dump of AF_UNSPEC walks
- * only the ARP/ND tables, and the kernel rejects an AF_BRIDGE request that carries a
- * bare rtgenmsg with EINVAL, so the request carries a full ndmsg. After a warm restart
- * this dump is the only replay of those entries into the reconcile cache: the kernel
- * keeps them, so no event announces them again.
- */
-void FdbSync::dumpBridgeFdb()
+NetlinkSocket openBridgeFdbSocket()
 {
-    std::unique_ptr<struct nl_sock, decltype(&nl_socket_free)> sock(nl_socket_alloc(), nl_socket_free);
+    NetlinkSocket sock(nl_socket_alloc(), nl_socket_free);
     if (!sock)
     {
         SWSS_LOG_ERROR("Unable to allocate a netlink socket for the bridge FDB dump");
@@ -234,20 +232,69 @@ void FdbSync::dumpBridgeFdb()
         throw runtime_error("fdbsyncd: unable to connect the bridge FDB dump socket");
     }
 
+    return sock;
+}
+
+void drainLiveNetlink(Selectable &live)
+{
+    struct pollfd fd = {live.getFd(), POLLIN, 0};
+    for (;;)
+    {
+        int ready = poll(&fd, 1, 0);
+        if (ready == 0)
+            return;
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0 || (fd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            throw runtime_error("fdbsyncd: unable to drain live netlink before reconciliation");
+        if (fd.revents & POLLIN)
+            live.readData();
+    }
+}
+
+}
+
+void FdbSync::dumpBridgeFdb()
+{
+    auto sock = openBridgeFdbSocket();
+    // An incomplete startup dump leaves the warm cache eligible for the later sweep.
     dumpBridgeFdb(sock.get());
 }
 
-/*
- * Sends the dump request on sock and hands every reply to NetDispatcher, as the
- * main netlink socket does, until the kernel ends the dump. A dump that the kernel
- * flags inconsistent or ends with an errno can skip entries that did not change, and
- * no event replays those, so it is run again, up to BRIDGE_FDB_DUMP_ATTEMPTS times.
- */
-void FdbSync::dumpBridgeFdb(struct nl_sock *sock)
+void FdbSync::reconcileWarmRestart(Selectable &live)
 {
-    int doneErr = 0;
+    auto sock = openBridgeFdbSocket();
+    reconcileWarmRestart(sock.get(), live);
+}
 
-    nl_socket_modify_cb(sock, NL_CB_VALID, NL_CB_CUSTOM, dispatchFdbDumpReply, nullptr);
+void FdbSync::reconcileWarmRestart(struct nl_sock *sock, Selectable &live)
+{
+    drainLiveNetlink(live);
+    // Zebra can populate the bridge FDB after the startup dump. Apply the snapshot
+    // first, then process live notifications queued while the dump was in progress.
+    bool complete = dumpBridgeFdb(sock, true);
+    drainLiveNetlink(live);
+    if (!complete)
+    {
+        m_AppRestartAssist->keepStaleEntries(
+            [this](const string &tableName, const string &key, const vector<FieldValueTuple> &fvVector)
+            {
+                trackKeptEntry(tableName, key, fvVector);
+            });
+    }
+    m_reconcileDone = true;
+    m_AppRestartAssist->reconcile();
+}
+
+/* A full ndmsg selects the bridge FDB. AF_UNSPEC dumps ARP/ND and a bare
+ * AF_BRIDGE rtgenmsg is rejected. Only publish replies from a complete attempt.
+ */
+bool FdbSync::dumpBridgeFdb(struct nl_sock *sock, bool refreshWarmCache)
+{
+    int doneErr;
+    NetlinkMessages messages;
+
+    nl_socket_modify_cb(sock, NL_CB_VALID, NL_CB_CUSTOM, stageFdbDumpReply, &messages);
     nl_socket_modify_cb(sock, NL_CB_FINISH, NL_CB_CUSTOM, readFdbDumpDone, &doneErr);
 
     struct ndmsg ndm;
@@ -256,7 +303,8 @@ void FdbSync::dumpBridgeFdb(struct nl_sock *sock)
 
     for (int attempt = 1; attempt <= BRIDGE_FDB_DUMP_ATTEMPTS; attempt++)
     {
-        doneErr = 0;
+        doneErr = -EIO; // Require a successful NLMSG_DONE before applying the snapshot.
+        messages.clear();
         int err = nl_send_simple(sock, RTM_GETNEIGH, NLM_F_DUMP, &ndm, sizeof(ndm));
         if (err < 0)
         {
@@ -278,8 +326,19 @@ void FdbSync::dumpBridgeFdb(struct nl_sock *sock)
 
         if (err == 0 && doneErr == 0)
         {
+            if (refreshWarmCache)
+            {
+                // Earlier observations are no longer authoritative for keys missing from this snapshot.
+                m_AppRestartAssist->readTablesToMap(false);
+                m_mac.clear();
+                m_imet_route.clear();
+            }
+            for (const auto &msg : messages)
+            {
+                NetDispatcher::getInstance().onNetlinkMessage(msg.get());
+            }
             SWSS_LOG_NOTICE("Bridge FDB dump complete");
-            return;
+            return true;
         }
 
         if (err == -NLE_DUMP_INTR)
@@ -294,18 +353,7 @@ void FdbSync::dumpBridgeFdb(struct nl_sock *sock)
         }
     }
 
-    /*
-     * Some entries may not have been replayed. In a warm restart keep them rather than
-     * let the reconcile delete them, and track them so that later events for them apply.
-     */
-    if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
-    {
-        m_AppRestartAssist->keepStaleEntries(
-            [this](const string &tableName, const string &key, const vector<FieldValueTuple> &fvVector)
-            {
-                trackKeptEntry(tableName, key, fvVector);
-            });
-    }
+    return false;
 }
 
 /*
@@ -1006,49 +1054,35 @@ void FdbSync::imetDelRoute(struct nl_addr *vtep, string vlan_str, uint32_t vni)
     string vlan_id = "Vlan" + vlan_str;
     string key = vlan_id + ":" + nl_addr2str(vtep, buf, sizeof(buf));
 
-    if (!checkDelImet(key, vni))
-    {
-        return;
-    }
-
-    SWSS_LOG_INFO("%sIMET Del route key:%s vtep:%s %s", 
-            (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress()) ? "WARM-RESTART:" : "",
-            key.c_str(), nl_addr2str(vtep, buf, sizeof(buf)), vlan_id.c_str());
-
-    std::vector<FieldValueTuple> fvVector;
-    FieldValueTuple f("vni", to_string(vni));
-    fvVector.push_back(f);
-
-    // If warmstart is in progress, we take all netlink changes into the cache map
+    bool tracked = checkDelImet(key, vni);
     if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
     {
-        m_AppRestartAssist->insertToMap(APP_VXLAN_REMOTE_VNI_TABLE_NAME, key, fvVector, true);
+        // A restored row may have no entry in the live map yet.
+        m_AppRestartAssist->insertToMap(APP_VXLAN_REMOTE_VNI_TABLE_NAME, key, {}, true);
         return;
     }
-    
+    if (!tracked)
+    {
+        return;
+    }
+
+    SWSS_LOG_INFO("IMET Del route key:%s vtep:%s %s",
+            key.c_str(), nl_addr2str(vtep, buf, sizeof(buf)), vlan_id.c_str());
+
     m_imetTable.del(key);
     return;
 }
 
 void FdbSync::macDelVxlanDB(string key)
 {
-    std::vector<FieldValueTuple> fvVector;
     string type = m_mac[key].type;
     string vni = to_string(m_mac[key].vni);
     string ifname = m_mac[key].ifname;
-    string protocol = to_string(m_mac[key].protocol);
-
-    FieldValueTuple t("type", type);
-    FieldValueTuple v("vni", vni);
-    FieldValueTuple f("ifname", ifname);
-    FieldValueTuple p("protocol", protocol);
 
     if (m_mac[key].nhtype == FdbDest::VTEP)
     {
         // VTEP destination
         string vtep = m_mac[key].nexthop_value;
-        FieldValueTuple nh("remote_vtep", vtep);
-        fvVector.push_back(nh);
         SWSS_LOG_NOTICE("VXLAN_FDB_TABLE: DEL_KEY %s vtep:%s type:%s vni:%s protocol:%u",
                         key.c_str(), vtep.c_str(), type.c_str(), vni.c_str(), m_mac[key].protocol);
     }
@@ -1056,8 +1090,6 @@ void FdbSync::macDelVxlanDB(string key)
     {
         // Nexthop group destination
         string nexthop_group = m_mac[key].nexthop_value;
-        FieldValueTuple nh("nexthop_group", nexthop_group);
-        fvVector.push_back(nh);
         SWSS_LOG_NOTICE("VXLAN_FDB_TABLE: DEL_KEY %s nexthop_group:%s type:%s vni:%s protocol:%u",
                         key.c_str(), nexthop_group.c_str(), type.c_str(), vni.c_str(), m_mac[key].protocol);
     }
@@ -1065,24 +1097,10 @@ void FdbSync::macDelVxlanDB(string key)
     {
         // Interface name destination
         string ifname = m_mac[key].nexthop_value;
-        FieldValueTuple nh("ifname", ifname);
-        fvVector.push_back(nh);
         SWSS_LOG_INFO("VXLAN_FDB_TABLE: DEL_KEY %s ifname:%s type:%s vni:%s protocol:%u",
                         key.c_str(), ifname.c_str(), type.c_str(), vni.c_str(), m_mac[key].protocol);
     }
 
-    fvVector.push_back(t);
-    fvVector.push_back(v);
-    fvVector.push_back(f);
-    fvVector.push_back(p);
-
-    // If warmstart is in progress, we take all netlink changes into the cache map
-    if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
-    {
-        m_AppRestartAssist->insertToMap(APP_VXLAN_FDB_TABLE_NAME, key, fvVector, true);
-        return;
-    }
-    
     m_fdbTable.del(key);
     return;
 
@@ -1176,6 +1194,12 @@ void FdbSync::macAddVxlan(string key, struct nl_addr *vtep, string type, uint32_
 
 void FdbSync::macDelVxlan(string key)
 {
+    if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
+    {
+        m_AppRestartAssist->insertToMap(APP_VXLAN_FDB_TABLE_NAME, key, {}, true);
+        m_mac.erase(key);
+        return;
+    }
     if (m_mac.find(key) != m_mac.end())
     {
         if (m_mac[key].nhtype == FdbDest::VTEP)

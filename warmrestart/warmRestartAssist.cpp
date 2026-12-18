@@ -132,8 +132,9 @@ void AppRestartAssist::warmStartDisabled()
 }
 
 // Read table(s) from APPDB and append stale flag then insert to cachemap
-void AppRestartAssist::readTablesToMap()
+void AppRestartAssist::readTablesToMap(bool markRestored)
 {
+    appTableCacheMap.clear();
     vector<string> keys;
 
     for (auto it = m_appTables.begin(); it != m_appTables.end(); it++)
@@ -162,7 +163,10 @@ void AppRestartAssist::readTablesToMap()
             // insert to the cache map
             appTableCacheMap[it->first][key] = fv;
         }
-        WarmStart::setWarmStartState(m_appName, WarmStart::RESTORED);
+        if (markRestored)
+        {
+            WarmStart::setWarmStartState(m_appName, WarmStart::RESTORED);
+        }
         SWSS_LOG_NOTICE("Restored appDB table to %s internal cache map", (it->first).c_str());
     }
     return;
@@ -226,9 +230,11 @@ void AppRestartAssist::insertToMap(string tableName, string key, vector<FieldVal
              *    - The correct logic should be: set the state to same only if the state is not NEW
              * This is a very rare case because in most of times the entry won't be updated for multiple times
              */
-            if (state == NEW)
+            if (state == NEW || state == DELETE)
             {
-                SWSS_LOG_NOTICE("%s, found key: %s, it has been updated for the second time, keep state as NEW",
+                // A delete followed by a re-add may refer to a key never written to APPL_DB.
+                setCacheEntryState(found->second, NEW);
+                SWSS_LOG_NOTICE("%s, found key: %s, write the updated or re-added entry",
                                 tableName.c_str(), key.c_str());
             }
             else
