@@ -512,6 +512,32 @@ TEST_F(FdbSyncdTest, testWarmReplayKeepsRemoteMac)
     EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "1.1.1.1");
 }
 
+TEST_F(FdbSyncdTest, testWarmBridgeDumpPicksUpLateRemoteEntries)
+{
+    fake_kernel::reset();
+    m_mockFdbSync.m_AppRestartAssist = new AppRestartAssist(m_pipeline.get(), "fdbsyncd", "swss", 0);
+    m_mockFdbSync.m_AppRestartAssist->m_warmStartInProgress = true;
+    NeighDispatch dispatch(&m_mockFdbSync);
+    auto *sock = fake_kernel::openSocket();
+
+    m_mockFdbSync.dumpBridgeFdb(sock);
+    const std::string macKey = "Vlan20:00:02:03:04:05:01";
+    const std::string vtepKey = "Vlan20:1.1.1.1";
+    EXPECT_EQ(m_mockFdbSync.m_mac.count(macKey), 0u);
+    EXPECT_EQ(m_mockFdbSync.m_imet_route.count(vtepKey), 0u);
+
+    // The restarted Zebra populated the kernel after startup without refreshing the cache via events.
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, "1.1.1.1", 143, 20, swss::MacAddress("00:02:03:04:05:01")));
+    fake_kernel::bridge_fdb.push_back(mac_route_msg(true, 0, "1.1.1.1", 143, 20, swss::MacAddress("00:00:00:00:00:00")));
+    m_mockFdbSync.dumpBridgeFdb(sock);
+
+    EXPECT_EQ(fake_kernel::requests.size(), 2u);
+    EXPECT_EQ(m_mockFdbSync.m_mac.count(macKey), 1u);
+    EXPECT_EQ(m_mockFdbSync.m_imet_route.count(vtepKey), 1u);
+    nl_socket_free(sock);
+    fake_kernel::reset();
+}
+
 /* A socket that cannot send or read the dump is fatal: without the replay, a warm reconcile loses every entry. */
 TEST_F(FdbSyncdTest, testBridgeFdbDumpSocketFailureThrows)
 {
@@ -810,7 +836,7 @@ TEST_F(FdbSyncdTest, testMacDestinationChangeDropsOldFields)
     ASSERT_TRUE(vxlan_fdb_table.get(key, fieldValues));
     EXPECT_EQ(swss::fvsGetValue(fieldValues, "remote_vtep", true).get(), "1.1.1.1");
 
-    m_mockFdbSync.macAddVxlan(key, nullptr, "dynamic", 5003, "PortChannel1", "0", FdbDest::IFNAME);
+    m_mockFdbSync.macAddVxlan(key, nullptr, "dynamic", 5003, "PortChannel1", "0", FdbDest::IFNAME, RTPROT_UNSPEC);
     ASSERT_TRUE(vxlan_fdb_table.get(key, fieldValues));
     EXPECT_EQ(swss::fvsGetValue(fieldValues, "ifname", true).get(), "PortChannel1");
     EXPECT_FALSE(swss::fvsGetValue(fieldValues, "remote_vtep", true));

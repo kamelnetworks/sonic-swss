@@ -151,6 +151,9 @@ int main(int argc, char **argv)
                     {
                         if (sync.getRestartAssist()->checkReconcileTimer(temps))
                         {
+                            // After a system reboot, Zebra can populate the bridge FDB after the startup dump.
+                            // Refresh from the kernel before treating entries without a notification as stale.
+                            sync.dumpBridgeFdb();
                             sync.m_reconcileDone = true;
                             sync.getRestartAssist()->stopReconcileTimer(s);
                             sync.getRestartAssist()->reconcile();
