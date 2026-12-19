@@ -64,9 +64,48 @@ DebugCounterOrch::~DebugCounterOrch(void)
     SWSS_LOG_ENTER();
 }
 
+bool DebugCounterOrch::bake()
+{
+    m_isWarmRestoreStage = true;
+    return Orch::bake();
+}
+
+void DebugCounterOrch::onWarmBootEnd()
+{
+    if (!m_isWarmRestoreStage)
+    {
+        return;
+    }
+
+    m_isWarmRestoreStage = false;
+    for (auto it = debug_counters.begin(); it != debug_counters.end();)
+    {
+        const auto &name = it->first;
+        const auto &counter = it->second;
+        auto type = counter->getCounterType();
+        try
+        {
+            registerDebugCounterStat(name, type, counter->getDebugCounterSAIStat());
+            ++it;
+        }
+        catch (const std::runtime_error &error)
+        {
+            SWSS_LOG_ERROR("Failed to restore debug counter '%s' after APPLY_VIEW: %s", name.c_str(), error.what());
+            eraseDebugCounterStat(name, type);
+            it = debug_counters.erase(it);
+        }
+    }
+}
+
 void DebugCounterOrch::update(SubjectType type, void *cntx)
 {
     SWSS_LOG_ENTER();
+
+    // The full port set will be registered after syncd applies the view.
+    if (m_isWarmRestoreStage)
+    {
+        return;
+    }
 
     if (type == SUBJECT_TYPE_PORT_CHANGE) 
     {
@@ -418,18 +457,12 @@ task_process_status DebugCounterOrch::uninstallDebugCounter(const string& counte
 
     DebugCounter *counter = it->second.get();
     string counter_type = counter->getCounterType();
-    string counter_stat = counter->getDebugCounterSAIStat();
-
-    uninstallDebugFlexCounters(counter_type, counter_stat, SAI_NULL_OBJECT_ID, counter_name);
-
-    if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
+    if (!m_isWarmRestoreStage)
     {
-        m_counterNameToPortStatMap->hdel("", counter_name);
+        string counter_stat = counter->getDebugCounterSAIStat();
+        uninstallDebugFlexCounters(counter_type, counter_stat, SAI_NULL_OBJECT_ID, counter_name);
     }
-    else
-    {
-        m_counterNameToSwitchStatMap->hdel("", counter_name);
-    }
+    eraseDebugCounterStat(counter_name, counter_type);
     debug_counters.erase(it);
 
     SWSS_LOG_NOTICE("Successfully deleted drop counter %s", counter_name.c_str());
@@ -765,8 +798,15 @@ std::string DebugCounterOrch::getDebugCounterType(const vector<FieldValueTuple>&
 void DebugCounterOrch::createDropCounter(const string& counter_name, const string& counter_type, const unordered_set<string>& drop_reasons)
 {
     auto counter = std::unique_ptr<DropCounter>(new DropCounter(counter_name, counter_type, drop_reasons));
-    std::string counter_stat = counter->getDebugCounterSAIStat();
+    if (!m_isWarmRestoreStage)
+    {
+        registerDebugCounterStat(counter_name, counter_type, counter->getDebugCounterSAIStat());
+    }
     debug_counters.emplace(counter_name, std::move(counter));
+}
+
+void DebugCounterOrch::registerDebugCounterStat(const string& counter_name, const string& counter_type, const string& counter_stat)
+{
     installDebugFlexCounters(counter_type, counter_stat);
 
     if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
@@ -776,6 +816,18 @@ void DebugCounterOrch::createDropCounter(const string& counter_name, const strin
     else
     {
         m_counterNameToSwitchStatMap->set("", { FieldValueTuple(counter_name, counter_stat) });
+    }
+}
+
+void DebugCounterOrch::eraseDebugCounterStat(const string& counter_name, const string& counter_type)
+{
+    if (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS)
+    {
+        m_counterNameToPortStatMap->hdel("", counter_name);
+    }
+    else
+    {
+        m_counterNameToSwitchStatMap->hdel("", counter_name);
     }
 }
 

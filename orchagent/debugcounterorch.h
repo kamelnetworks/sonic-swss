@@ -31,6 +31,8 @@ public:
     virtual ~DebugCounterOrch(void);
 
     void doTask(Consumer& consumer);
+    bool bake() override;
+    void onWarmBootEnd() override;
 
     void update(SubjectType, void *cntx);
 
@@ -54,6 +56,8 @@ private:
 
     // Flex Counter Management Functions
     CounterType getFlexCounterType(const std::string& counter_type) noexcept(false);
+    void registerDebugCounterStat(const std::string& name, const std::string& type, const std::string& stat);
+    void eraseDebugCounterStat(const std::string& name, const std::string& type);
     void installDebugFlexCounters(
             const std::string& counter_type,
             const std::string& counter_stat,
@@ -96,6 +100,7 @@ private:
     FlexCounterStatManager flex_counter_manager;
 
     DebugCounterMap debug_counters;
+    bool m_isWarmRestoreStage = false;
 
     // portDebugStatIds will store the debug counter stats that have been
     // configured
