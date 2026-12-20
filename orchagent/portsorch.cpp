@@ -9582,6 +9582,7 @@ void PortsOrch::addQueueFlexCountersPerPortPerQueueIndex(const Port& port, size_
     else
     {
         queue_ids = port.m_queue_ids;
+        counter_stats.emplace(sai_serialize_queue_stat(SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES));
     }
 
     queue_stat_manager.setCounterIdList(queue_ids[queueIndex], CounterType::QUEUE, counter_stats, queueType);
