@@ -1111,7 +1111,8 @@ void CrmOrch::updateCrmCountersTable()
             {
                 if (!isValidCrmAvailableCount(cnt.second.availableCounter))
                 {
-                    // Do not publish an underflowed / garbage availability.
+                    // A previously reported availability is no longer valid.
+                    m_countersCrmTable->hdel(cnt.first, i.first);
                     continue;
                 }
 

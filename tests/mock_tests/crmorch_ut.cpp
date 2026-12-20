@@ -102,4 +102,36 @@ namespace crmorch_test
             gCrmOrch, "ACL_TABLE:zero", "crm_stats_acl_counter_available", value));
         EXPECT_EQ(value, "0");
     }
+
+    TEST_F(CrmOrchTest, InvalidSampleWithdrawsPreviousAvailability)
+    {
+        auto &resource = aclCounterResource();
+        resource.resStatus = CrmResourceStatus::CRM_RES_SUPPORTED;
+        const std::string key = "ACL_TABLE:invalid-sample";
+        const std::string available = "crm_stats_acl_counter_available";
+        const std::string used = "crm_stats_acl_counter_used";
+        auto &cnt = counter(resource, key);
+        cnt.usedCounter = 5;
+        cnt.availableCounter = 22;
+        auto publish = [&] { Portal::CrmOrchInternal::updateCrmCountersTable(gCrmOrch); };
+        auto read = [&](const std::string &field, std::string &value) {
+            return Portal::CrmOrchInternal::getCrmCounterValue(gCrmOrch, key, field, value);
+        };
+
+        std::string value;
+        publish();
+        ASSERT_TRUE(read(available, value));
+        EXPECT_EQ(value, "22");
+
+        cnt.availableCounter = std::numeric_limits<uint32_t>::max() - 4;
+        publish();
+        EXPECT_FALSE(read(available, value));
+        ASSERT_TRUE(read(used, value));
+        EXPECT_EQ(value, "5");
+
+        cnt.availableCounter = 0;
+        publish();
+        ASSERT_TRUE(read(available, value));
+        EXPECT_EQ(value, "0");
+    }
 }
