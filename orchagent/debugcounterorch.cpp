@@ -117,6 +117,10 @@ void DebugCounterOrch::update(SubjectType type, void *cntx)
 
         PortUpdate *update = static_cast<PortUpdate *>(cntx);
         Port &port = update->port;
+        if (port.m_type != Port::Type::PHY)
+        {
+            return;
+        }
 
         if (update->add) 
         {
@@ -132,8 +136,14 @@ void DebugCounterOrch::update(SubjectType type, void *cntx)
                 }
             }
         } 
-        else 
+        else
         {
+            if (debug_monitor_enabled)
+            {
+                string key = string(DEBUG_DROP_MONITOR_FLEX_COUNTER_GROUP) + ":" + sai_serialize_object_id(port.m_port_id);
+                stopFlexCounterPolling(gSwitchId, key);
+            }
+
             for (const auto& debug_counter: debug_counters)
             {
                 DebugCounter *counter = debug_counter.second.get();
@@ -142,7 +152,7 @@ void DebugCounterOrch::update(SubjectType type, void *cntx)
                 auto flex_counter_type = getFlexCounterType(counter_type);
                 if (flex_counter_type == CounterType::PORT_DEBUG)
                 {
-                    uninstallDebugFlexCounters(counter_type, counter_stat, port.m_port_id);
+                    uninstallDebugFlexCounters(counter_type, counter_stat, port.m_port_id, debug_counter.first);
                 }
             }
         }
@@ -697,11 +707,15 @@ void DebugCounterOrch::uninstallDebugFlexCounters(const string& counter_type,
     SWSS_LOG_ENTER();
     CounterType flex_counter_type = getFlexCounterType(counter_type);
 
-    // Remove the counter_stat from being tracked in debug drop monitor
-    auto counter_stat_iter = portDebugMonitorStatIds.find(counter_stat);
-    portDebugMonitorStatIds.erase(counter_stat_iter);
-    string monitored_debug_counter_stat = counterIdsToStr(portDebugMonitorStatIds);
-    SWSS_LOG_DEBUG("Removed %s from: %s", counter_stat.c_str(), monitored_debug_counter_stat.c_str());
+    // A port removal leaves the counter configured on the remaining ports.
+    const bool removing_counter = port_id == SAI_NULL_OBJECT_ID;
+    string monitored_debug_counter_stat;
+    if (removing_counter)
+    {
+        portDebugMonitorStatIds.erase(counter_stat);
+        monitored_debug_counter_stat = counterIdsToStr(portDebugMonitorStatIds);
+        SWSS_LOG_DEBUG("Removed %s from: %s", counter_stat.c_str(), monitored_debug_counter_stat.c_str());
+    }
 
     // Make a vector of keys to delete from COUNTERS_DB, these keys are used by drop counter monitor
     std::vector<std::string> debug_drop_monitor_stats_fields;
@@ -738,7 +752,7 @@ void DebugCounterOrch::uninstallDebugFlexCounters(const string& counter_type,
 
             debug_drop_monitor_stats_fields.push_back("DEBUG_DROP_MONITOR_STATS|" + counter_name + "|" + curr.first);
 
-            if (debug_monitor_enabled)
+            if (debug_monitor_enabled && removing_counter)
             {
                 string key = string(DEBUG_DROP_MONITOR_FLEX_COUNTER_GROUP) + ":" + sai_serialize_object_id(curr.second.m_port_id);
                 stopFlexCounterPolling(gSwitchId, key);
