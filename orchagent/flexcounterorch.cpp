@@ -46,6 +46,7 @@ extern string gMySwitchType;
 #define FLEX_COUNTER_DELAY_SEC 60
 
 #define BUFFER_POOL_WATERMARK_KEY   "BUFFER_POOL_WATERMARK"
+#define BUFFER_POOL_OCCUPANCY_KEY   "BUFFER_POOL_OCCUPANCY"
 #define PORT_KEY                    "PORT"
 #define PORT_PHY_ATTR_KEY           "PORT_PHY_ATTR"
 #define PORT_PHY_SERDES_ATTR_KEY    "PORT_PHY_SERDES_ATTR"
@@ -82,6 +83,7 @@ unordered_map<string, string> flexCounterGroupMap =
     {"PG_WATERMARK", PG_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {"PG_DROP", PG_DROP_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {BUFFER_POOL_WATERMARK_KEY, BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP},
+    {BUFFER_POOL_OCCUPANCY_KEY, BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {"RIF", RIF_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {"RIF_RATES", RIF_RATE_COUNTER_FLEX_COUNTER_GROUP},
     {"DEBUG_COUNTER", DEBUG_COUNTER_FLEX_COUNTER_GROUP},
@@ -292,6 +294,10 @@ void FlexCounterOrch::doTask(Consumer &consumer)
                     {
                         gBufferOrch->generateBufferPoolWatermarkCounterIdList();
                     }
+                    if (gBufferOrch && key == BUFFER_POOL_OCCUPANCY_KEY)
+                    {
+                        gBufferOrch->setBufferPoolOccupancyCounterEnabled(value == "enable");
+                    }
                     if (gFabricPortsOrch)
                     {
                         gFabricPortsOrch->generateQueueStats();
@@ -417,6 +423,15 @@ void FlexCounterOrch::doTask(Consumer &consumer)
             {
                 setFlexCounterGroupBulkChunkSize(flexCounterGroupMap[key], "NULL", "NULL");
                 m_groupsWithBulkChunkSize.erase(key);
+            }
+        }
+
+        else if (op == DEL_COMMAND && key == BUFFER_POOL_OCCUPANCY_KEY)
+        {
+            setFlexCounterGroupOperation(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, "disable");
+            if (gBufferOrch)
+            {
+                gBufferOrch->setBufferPoolOccupancyCounterEnabled(false);
             }
         }
 

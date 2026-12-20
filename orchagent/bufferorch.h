@@ -14,6 +14,7 @@
 
 #define BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP "BUFFER_POOL_WATERMARK_STAT_COUNTER"
 #define BUFFER_POOL_WATERMARK_FLEX_STAT_COUNTER_POLL_MSECS  "60000"
+#define BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP "BUFFER_POOL_OCCUPANCY_STAT_COUNTER"
 
 const string buffer_size_field_name         = "size";
 const string buffer_pool_type_field_name    = "type";
@@ -103,6 +104,7 @@ public:
     bool isPortReady(const std::string& port_name) const;
     static type_map m_buffer_type_maps;
     void generateBufferPoolWatermarkCounterIdList(void);
+    void setBufferPoolOccupancyCounterEnabled(bool enabled);
     const object_reference_map &getBufferPoolNameOidMap(void);
     void getBufferObjectsWithNonZeroProfile(vector<string> &nonZeroQueues, const string &table);
 
@@ -118,6 +120,7 @@ private:
     void doTask() override;
     virtual void doTask(Consumer& consumer);
     void clearBufferPoolWatermarkCounterIdList(const sai_object_id_t object_id);
+    void updateBufferPoolOccupancyCounter(sai_object_id_t objectId, bool enabled);
     void initTableHandlers();
     void initBufferReadyLists(DBConnector *confDb, DBConnector *applDb);
     void initBufferReadyList(Table& table, bool isConfigDb);
@@ -157,6 +160,7 @@ private:
     unique_ptr<DBConnector> m_countersDb;
 
     bool m_isBufferPoolWatermarkCounterIdListGenerated = false;
+    bool m_bufferPoolOccupancyCounterEnabled = false;
     set<string> m_partiallyAppliedQueues;
 
     // Bulk task buffers per DB operation
