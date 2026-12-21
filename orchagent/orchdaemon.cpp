@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <signal.h>
 #include "orchdaemon.h"
+#include "tamintexperimentorch.h"
 #include "logger.h"
 #include <sairedis.h>
 #include "namelabelmapper.h"
@@ -622,6 +623,8 @@ bool OrchDaemon::init()
     m_orchList.push_back(gFdbOrch);
     m_orchList.push_back(gMirrorOrch);
     m_orchList.push_back(gAclOrch);
+    if (platform == BRCM_PLATFORM_SUBSTRING)
+        m_orchList.push_back(new TamIntExperimentOrch(m_configDb, m_stateDb));
     m_orchList.push_back(gPbhOrch);
     m_orchList.push_back(chassis_frontend_orch);
     m_orchList.push_back(vrf_orch);
