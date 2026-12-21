@@ -1,5 +1,6 @@
 #include "tamintexperimentorch.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -44,8 +45,52 @@ TamIntExperimentOrch::TamIntExperimentOrch(swss::DBConnector *configDb, swss::DB
 {
 }
 
+TamIntExperimentOrch::RoleAction TamIntExperimentOrch::parseRoleAction(const std::string &role)
+{
+    if (role == "none")
+        return RoleAction::None;
+    if (role == "insert")
+        return RoleAction::Insert;
+    if (role == "delete")
+        return RoleAction::Delete;
+    return RoleAction::Invalid;
+}
+
+TamIntExperimentOrch::AclRule TamIntExperimentOrch::makeAclRule(
+        sai_object_id_t tamInt, uint8_t matchProtocol, RoleAction role)
+{
+    AclRule rule;
+    rule.actions[0] = SAI_ACL_ACTION_TYPE_TAM_INT_OBJECT;
+    auto &attrs = rule.entryAttrs;
+    attrs[0].id = SAI_ACL_ENTRY_ATTR_TABLE_ID;
+    attrs[1].id = SAI_ACL_ENTRY_ATTR_PRIORITY;
+    attrs[1].value.u32 = 100;
+    attrs[2].id = SAI_ACL_ENTRY_ATTR_ADMIN_STATE;
+    attrs[2].value.booldata = true;
+    attrs[3].id = SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL;
+    attrs[3].value.aclfield.enable = true;
+    attrs[3].value.aclfield.data.u8 = matchProtocol;
+    attrs[3].value.aclfield.mask.u8 = 0xff;
+    attrs[4].id = SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT;
+    attrs[4].value.aclaction.enable = true;
+    attrs[4].value.aclaction.parameter.oid = tamInt;
+
+    if (role == RoleAction::Insert || role == RoleAction::Delete)
+    {
+        const bool insert = role == RoleAction::Insert;
+        rule.actionCount = 2;
+        rule.actions[1] = insert ? SAI_ACL_ACTION_TYPE_INT_INSERT : SAI_ACL_ACTION_TYPE_INT_DELETE;
+        attrs[5].id = insert ? SAI_ACL_ENTRY_ATTR_ACTION_INT_INSERT : SAI_ACL_ENTRY_ATTR_ACTION_INT_DELETE;
+        attrs[5].value.aclaction.enable = true;
+        attrs[5].value.aclaction.parameter.booldata = true;
+    }
+
+    return rule;
+}
+
 TamIntExperimentOrch::Result TamIntExperimentOrch::create(
-        int32_t reportType, uint32_t deviceId, uint8_t protocol, bool extension)
+        int32_t reportType, uint32_t deviceId, uint8_t protocol,
+        uint8_t matchProtocol, bool extension, RoleAction role)
 {
     sai_attribute_t ingress{};
     ingress.id = SAI_SWITCH_ATTR_INGRESS_ACL;
@@ -90,7 +135,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::create(
     }
 
     int32_t bindPoint = SAI_ACL_BIND_POINT_TYPE_SWITCH;
-    int32_t action = SAI_ACL_ACTION_TYPE_TAM_INT_OBJECT;
+    auto rule = makeAclRule(m_int, matchProtocol, role);
     std::array<sai_attribute_t, 4> tableAttrs{};
     tableAttrs[0].id = SAI_ACL_TABLE_ATTR_ACL_STAGE;
     tableAttrs[0].value.s32 = SAI_ACL_STAGE_INGRESS;
@@ -99,7 +144,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::create(
     tableAttrs[2].id = SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL;
     tableAttrs[2].value.booldata = true;
     tableAttrs[3].id = SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST;
-    tableAttrs[3].value.s32list = {1, &action};
+    tableAttrs[3].value.s32list = {rule.actionCount, rule.actions.data()};
     status = sai_acl_api->create_acl_table(&m_table, gSwitchId, tableAttrs.size(), tableAttrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
@@ -107,21 +152,11 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::create(
         return {"create_acl_table", status};
     }
 
-    std::array<sai_attribute_t, 5> entryAttrs{};
-    entryAttrs[0].id = SAI_ACL_ENTRY_ATTR_TABLE_ID;
-    entryAttrs[0].value.oid = m_table;
-    entryAttrs[1].id = SAI_ACL_ENTRY_ATTR_PRIORITY;
-    entryAttrs[1].value.u32 = 100;
-    entryAttrs[2].id = SAI_ACL_ENTRY_ATTR_ADMIN_STATE;
-    entryAttrs[2].value.booldata = true;
-    entryAttrs[3].id = SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL;
-    entryAttrs[3].value.aclfield.enable = true;
-    entryAttrs[3].value.aclfield.data.u8 = protocol;
-    entryAttrs[3].value.aclfield.mask.u8 = 0xff;
-    entryAttrs[4].id = SAI_ACL_ENTRY_ATTR_ACTION_TAM_INT_OBJECT;
-    entryAttrs[4].value.aclaction.enable = true;
-    entryAttrs[4].value.aclaction.parameter.oid = m_int;
-    status = sai_acl_api->create_acl_entry(&m_entry, gSwitchId, entryAttrs.size(), entryAttrs.data());
+    rule.entryAttrs[0].value.oid = m_table;
+    SWSS_LOG_NOTICE("TAM INT experiment %s: entering create_acl_entry", m_owner.c_str());
+    status = sai_acl_api->create_acl_entry(&m_entry, gSwitchId, 4 + rule.actionCount, rule.entryAttrs.data());
+    SWSS_LOG_NOTICE("TAM INT experiment %s: create_acl_entry returned %s",
+                    m_owner.c_str(), sai_serialize_status(status).c_str());
     if (status != SAI_STATUS_SUCCESS)
     {
         m_entry = SAI_NULL_OBJECT_ID;
@@ -184,12 +219,12 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::remove()
 }
 
 void TamIntExperimentOrch::publish(const std::string &key, const char *state,
-                                   Result result, Result cleanup)
+                                   Result result, const char *roleAction, Result cleanup)
 {
     const auto status = sai_serialize_status(result.status);
     const auto cleanupStatus = sai_serialize_status(cleanup.status);
     const bool ownsGraph = key == m_owner;
-    m_statusTable.set(key, {
+    std::vector<swss::FieldValueTuple> fields = {
         {"state", state},
         {"stage", result.stage},
         {"sai_status", status},
@@ -199,7 +234,10 @@ void TamIntExperimentOrch::publish(const std::string &key, const char *state,
         {"int_oid", sai_serialize_object_id(ownsGraph ? m_int : SAI_NULL_OBJECT_ID)},
         {"table_oid", sai_serialize_object_id(ownsGraph ? m_table : SAI_NULL_OBJECT_ID)},
         {"entry_oid", sai_serialize_object_id(ownsGraph ? m_entry : SAI_NULL_OBJECT_ID)},
-    });
+    };
+    if (roleAction)
+        fields.emplace_back("role_action", roleAction);
+    m_statusTable.set(key, fields);
     SWSS_LOG_NOTICE("TAM INT experiment %s: %s (%s: %s, cleanup %s: %s)",
                     key.c_str(), state, result.stage, status.c_str(), cleanup.stage, cleanupStatus.c_str());
 }
@@ -224,20 +262,29 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
         }
         else if (op == SET_COMMAND && key != m_owner)
         {
+            const auto &fields = kfvFieldsValues(entry);
+            const auto roleField = std::find_if(fields.begin(), fields.end(),
+                    [](const auto &fv) { return fvField(fv) == "role_action"; });
+            const auto roleAction = roleField == fields.end() ? "none" : fvValue(*roleField);
+            const auto role = parseRoleAction(roleAction);
+
             if (!m_owner.empty())
             {
-                publish(key, "failed", {"experiment_busy", SAI_STATUS_OBJECT_IN_USE});
+                publish(key, "failed", {"experiment_busy", SAI_STATUS_OBJECT_IN_USE}, roleAction.c_str());
             }
             else if (!sai_tam_api || !sai_acl_api || !sai_switch_api ||
                      gRedisCommunicationMode == SAI_REDIS_COMMUNICATION_MODE_REDIS_ASYNC)
             {
-                publish(key, "failed", {"requires_synchronous_sai", SAI_STATUS_NOT_SUPPORTED});
+                publish(key, "failed", {"requires_synchronous_sai", SAI_STATUS_NOT_SUPPORTED}, roleAction.c_str());
             }
             else
             {
                 int32_t reportType = -1;
                 uint32_t deviceId = 0;
                 uint32_t protocol = 0;
+                uint32_t matchProtocol = 0;
+                bool hasMatchProtocol = false;
+                bool validMatchProtocol = true;
                 bool validDeviceId = false;
                 bool validProtocol = false;
                 std::string extension;
@@ -257,26 +304,34 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                         validDeviceId = parseNumber(fvValue(fv), std::numeric_limits<uint32_t>::max(), deviceId);
                     else if (fvField(fv) == "protocol")
                         validProtocol = parseNumber(fvValue(fv), std::numeric_limits<uint8_t>::max(), protocol);
+                    else if (fvField(fv) == "match_protocol")
+                    {
+                        hasMatchProtocol = true;
+                        validMatchProtocol = parseNumber(fvValue(fv), std::numeric_limits<uint8_t>::max(), matchProtocol);
+                    }
                     else if (fvField(fv) == "extension")
                         extension = fvValue(fv);
                 }
 
                 if (key.empty() || !validDeviceId || !validProtocol || reportType < 0 ||
+                    !validMatchProtocol || role == RoleAction::Invalid ||
                     (extension != "true" && extension != "false"))
                 {
-                    publish(key, "failed", {"validate_config", SAI_STATUS_INVALID_PARAMETER});
+                    publish(key, "failed", {"validate_config", SAI_STATUS_INVALID_PARAMETER}, roleAction.c_str());
                 }
                 else
                 {
                     m_owner = key;
-                    auto result = create(reportType, deviceId, static_cast<uint8_t>(protocol), extension == "true");
+                    auto result = create(reportType, deviceId, static_cast<uint8_t>(protocol),
+                                         static_cast<uint8_t>(hasMatchProtocol ? matchProtocol : protocol),
+                                         extension == "true", role);
                     if (result.status == SAI_STATUS_SUCCESS)
-                        publish(key, "active", result);
+                        publish(key, "active", result, roleAction.c_str());
                     else
                     {
                         auto cleanup = remove();
                         publish(key, cleanup.status == SAI_STATUS_SUCCESS ? "failed" : "cleanup_failed",
-                                result, cleanup);
+                                result, roleAction.c_str(), cleanup);
                     }
                 }
             }

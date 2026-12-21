@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include <sai.h>
 
 #include "orch.h"
@@ -16,11 +18,24 @@ private:
         sai_status_t status;
     };
 
+    enum class RoleAction { None, Insert, Delete, Invalid };
+
+    struct AclRule
+    {
+        std::array<int32_t, 2> actions{};
+        std::array<sai_attribute_t, 6> entryAttrs{};
+        uint32_t actionCount = 1;
+    };
+
+    static RoleAction parseRoleAction(const std::string &role);
+    static AclRule makeAclRule(sai_object_id_t tamInt, uint8_t matchProtocol, RoleAction role);
+
     void doTask(Consumer &consumer) override;
-    Result create(int32_t reportType, uint32_t deviceId, uint8_t protocol, bool extension);
+    Result create(int32_t reportType, uint32_t deviceId, uint8_t protocol,
+                  uint8_t matchProtocol, bool extension, RoleAction role);
     Result remove();
     void publish(const std::string &key, const char *state, Result result,
-                 Result cleanup = {"none", SAI_STATUS_SUCCESS});
+                 const char *roleAction = nullptr, Result cleanup = {"none", SAI_STATUS_SUCCESS});
 
     swss::Table m_statusTable;
     std::string m_owner;
