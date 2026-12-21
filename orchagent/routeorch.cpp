@@ -119,6 +119,10 @@ RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames,
 
     m_stateDb = shared_ptr<DBConnector>(new DBConnector("STATE_DB", 0));
     m_stateDefaultRouteTb = unique_ptr<swss::Table>(new Table(m_stateDb.get(), STATE_ROUTE_TABLE_NAME));
+    m_stateRouteFallbackTb = make_unique<Table>(m_stateDb.get(), "ROUTE_FALLBACK_TABLE");
+    vector<string> fallbackKeys;
+    m_stateRouteFallbackTb->getKeys(fallbackKeys);
+    m_routeFallbackKeys.insert(fallbackKeys.begin(), fallbackKeys.end());
 
     IpPrefix default_ip_prefix("0.0.0.0/0");
     updateDefRouteState("0.0.0.0/0");
@@ -1483,7 +1487,90 @@ bool RouteOrch::removeFineGrainedNextHopGroup(sai_object_id_t &next_hop_group_id
 
     gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_NEXTHOP_GROUP);
     m_nextHopGroupCount--;
+    retryTableFullNextHopGroups();
     return true;
+}
+
+/* Backoff for retrying a next hop group create that SAI refused. */
+static const std::chrono::seconds kNhgRetryInitialBackoff(5);
+static const std::chrono::seconds kNhgRetryMaxBackoff(300);
+
+void RouteOrch::recordRefusedNextHopGroup(const NextHopGroupKey &nexthops,
+                                          const vector<sai_object_id_t> &members,
+                                          sai_status_t status, bool refused_before)
+{
+    SWSS_LOG_ENTER();
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool null_oid = status == SAI_STATUS_SUCCESS;
+
+    if (!refused_before)
+    {
+        /* Report each refused group once. Retries of the same group are
+         * logged at INFO and don't trigger another SAI failure dump. */
+        if (null_oid)
+        {
+            SWSS_LOG_ERROR("SAI returned a null next hop group for %s", nexthops.to_string().c_str());
+        }
+        else
+        {
+            SWSS_LOG_ERROR("Failed to create next hop group %s, rv:%d",
+                           nexthops.to_string().c_str(), status);
+            if (!isSaiStatusPermanentFailure(status))
+            {
+                handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
+            }
+        }
+
+        /* Forget refusals nobody retried for a while: their routes are gone
+         * or no longer use this group. */
+        for (auto it = m_refusedNextHopGroups.begin(); it != m_refusedNextHopGroups.end();)
+        {
+            if (it->second.retry_at + kNhgRetryMaxBackoff < now)
+            {
+                it = m_refusedNextHopGroups.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        auto &entry = m_refusedNextHopGroups[nexthops];
+        entry.members = members;
+        entry.backoff = kNhgRetryInitialBackoff;
+        entry.retry_at = now + entry.backoff;
+        entry.status = status;
+        return;
+    }
+
+    auto &entry = m_refusedNextHopGroups[nexthops];
+    entry.members = members;
+    entry.backoff = entry.backoff * 2;
+    if (entry.backoff > kNhgRetryMaxBackoff)
+    {
+        entry.backoff = kNhgRetryMaxBackoff;
+    }
+    entry.retry_at = now + entry.backoff;
+    entry.status = status;
+    SWSS_LOG_INFO("Next hop group %s refused again by SAI, rv:%d, next retry in %llds",
+                  nexthops.to_string().c_str(), status,
+                  static_cast<long long>(entry.backoff.count()));
+}
+
+/* A group SAI refused for lack of space can fit once another group is gone:
+ * let the next doTask pass try it again without waiting for the backoff. */
+void RouteOrch::retryTableFullNextHopGroups()
+{
+    const auto now = std::chrono::steady_clock::now();
+    for (auto &it : m_refusedNextHopGroups)
+    {
+        if (it.second.status == SAI_STATUS_TABLE_FULL ||
+            it.second.status == SAI_STATUS_INSUFFICIENT_RESOURCES)
+        {
+            it.second.retry_at = now;
+        }
+    }
 }
 
 bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
@@ -1568,6 +1655,19 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
         SWSS_LOG_INFO("Skipping creation of nexthop group as none of nexthop are active");
         return false;
     }
+
+    /* Don't ask SAI again for a group it refused, until the backoff expires
+     * or the set of member next hops changes. */
+    auto refused = m_refusedNextHopGroups.find(nexthops);
+    bool refused_before = refused != m_refusedNextHopGroups.end();
+    if (refused_before && refused->second.members == next_hop_ids &&
+        std::chrono::steady_clock::now() < refused->second.retry_at)
+    {
+        SWSS_LOG_DEBUG("Skipping creation of next hop group %s refused by SAI, retry pending",
+                       nexthops.to_string().c_str());
+        return false;
+    }
+
     sai_attribute_t nhg_attr;
     vector<sai_attribute_t> nhg_attrs;
 
@@ -1575,22 +1675,18 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
     nhg_attr.value.s32 = m_switchOrch->checkOrderedEcmpEnable() ? SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_ORDERED_ECMP : SAI_NEXT_HOP_GROUP_TYPE_ECMP;
     nhg_attrs.push_back(nhg_attr);
 
-    sai_object_id_t next_hop_group_id;
+    sai_object_id_t next_hop_group_id = SAI_NULL_OBJECT_ID;
     sai_status_t status = sai_next_hop_group_api->create_next_hop_group(&next_hop_group_id,
                                                                         gSwitchId,
                                                                         (uint32_t)nhg_attrs.size(),
                                                                         nhg_attrs.data());
 
-    if (status != SAI_STATUS_SUCCESS)
+    if (status != SAI_STATUS_SUCCESS || next_hop_group_id == SAI_NULL_OBJECT_ID)
     {
-        SWSS_LOG_ERROR("Failed to create next hop group %s, rv:%d",
-                       nexthops.to_string().c_str(), status);
-        task_process_status handle_status = handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
-        if (handle_status != task_success)
-        {
-            return parseHandleSaiStatusFailure(handle_status);
-        }
+        recordRefusedNextHopGroup(nexthops, next_hop_ids, status, refused_before);
+        return false;
     }
+    m_refusedNextHopGroups.erase(nexthops);
 
     m_nextHopGroupCount++;
     SWSS_LOG_NOTICE("Create next hop group %s", nexthops.to_string().c_str());
@@ -1784,6 +1880,7 @@ bool RouteOrch::removeNextHopGroup(const NextHopGroupKey &nexthops, const bool i
     }
 
     m_nextHopGroupCount--;
+    retryTableFullNextHopGroups();
     gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_NEXTHOP_GROUP);
     MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
     sai_object_id_t mux_tunnel_nh_id = mux_orch->getTunnelNextHopId();
@@ -2838,6 +2935,7 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
     if (it_route_table == m_syncdRoutes.end())
     {
         SWSS_LOG_INFO("Failed to find route table, vrf_id 0x%" PRIx64 "\n", vrf_id);
+        clearRouteFallbackState(ctx.key);
         return true;
     }
 
@@ -2866,6 +2964,7 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
         SWSS_LOG_INFO("Failed to find route entry, vrf_id 0x%" PRIx64 ", prefix %s\n", vrf_id,
                       ipPrefix.to_string().c_str());
  
+        clearRouteFallbackState(ctx.key);
         return true;
     }
 
@@ -3280,6 +3379,22 @@ void RouteOrch::publishRouteState(const RouteBulkContext& ctx, const ReturnCode&
 {
     SWSS_LOG_ENTER();
 
+    if (status.ok() && !ctx.key.empty())
+    {
+        if (ctx.is_set && ctx.tmp_next_hop.getSize() == 1 && ctx.nhg.getSize() > 1)
+        {
+            m_stateRouteFallbackTb->set(ctx.key, {
+                {"desired_nexthops", to_string(ctx.nhg.getSize())},
+                {"programmed_nexthops", to_string(ctx.tmp_next_hop.getSize())},
+            });
+            m_routeFallbackKeys.insert(ctx.key);
+        }
+        else
+        {
+            clearRouteFallbackState(ctx.key);
+        }
+    }
+
     if (!gEnableFibSuppress)
     {
         return;
@@ -3298,6 +3413,15 @@ void RouteOrch::publishRouteState(const RouteBulkContext& ctx, const ReturnCode&
     const bool replace = false;
 
     m_routeStatePublisher.publishAsync(APP_ROUTE_TABLE_NAME, ctx.key, fvs, status, replace);
+}
+
+void RouteOrch::clearRouteFallbackState(const std::string& key)
+{
+    if (m_routeFallbackKeys.count(key))
+    {
+        m_stateRouteFallbackTb->del(key);
+        m_routeFallbackKeys.erase(key);
+    }
 }
 
 inline bool RouteOrch::isVipRoute(const IpPrefix &ipPrefix, const NextHopGroupKey &nextHops)

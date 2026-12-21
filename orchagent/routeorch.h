@@ -16,6 +16,7 @@
 #include "bulker.h"
 #include "fgnhgorch.h"
 #include <map>
+#include <chrono>
 #include "zmqrouteorch.h"
 #include "zmqrouteserver.h"
 #include <unordered_map>
@@ -299,6 +300,25 @@ private:
     std::set<NextHopKey> v6_active_default_route_nhops;
     shared_ptr<DBConnector> m_stateDb;
     unique_ptr<swss::Table> m_stateDefaultRouteTb;
+    unique_ptr<swss::Table> m_stateRouteFallbackTb;
+    std::set<std::string> m_routeFallbackKeys;
+
+    /* A next hop group create that SAI refused (or answered with a null
+     * OID). addRoute runs again on every doTask pass while the route is
+     * pending, so without this the create, the error log and the SAI
+     * failure dump would repeat at least once per second per route. */
+    struct RefusedNextHopGroup
+    {
+        std::vector<sai_object_id_t> members;   /* member next hop ids tried */
+        std::chrono::steady_clock::time_point retry_at;
+        std::chrono::seconds backoff;
+        sai_status_t status;                    /* last refusal */
+    };
+    std::map<NextHopGroupKey, RefusedNextHopGroup> m_refusedNextHopGroups;
+    void recordRefusedNextHopGroup(const NextHopGroupKey &nexthops,
+                                   const std::vector<sai_object_id_t> &members,
+                                   sai_status_t status, bool refused_before);
+    void retryTableFullNextHopGroups();
 
     RouteTables m_syncdRoutes;
     LabelRouteTables m_syncdLabelRoutes;
@@ -339,6 +359,7 @@ private:
     const NhgBase &getNhg(const std::string& nhg_index);
 
     void publishRouteState(const RouteBulkContext& ctx, const ReturnCode& status = ReturnCode(SAI_STATUS_SUCCESS));
+    void clearRouteFallbackState(const std::string& key);
 
     bool isVipRoute(const IpPrefix &ipPrefix, const NextHopGroupKey &nextHops);
     void createVipRouteSubnetDecapTerm(const IpPrefix &ipPrefix);
