@@ -25,17 +25,19 @@ private:
         std::array<int32_t, 2> actions{};
         std::array<sai_attribute_t, 6> entryAttrs{};
         uint32_t actionCount = 1;
+        uint32_t entryAttrCount = 3;
     };
 
     static RoleAction parseRoleAction(const std::string &role);
-    static AclRule makeAclRule(sai_object_id_t tamInt, uint8_t matchProtocol, RoleAction role);
+    static AclRule makeAclRule(sai_object_id_t tamInt, int32_t matchProtocol, RoleAction role, bool tableRoleAction);
 
     void doTask(Consumer &consumer) override;
     Result create(int32_t reportType, uint32_t deviceId, uint8_t protocol,
-                  uint8_t matchProtocol, bool extension, RoleAction role);
+                  int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction);
     Result remove();
     void publish(const std::string &key, const char *state, Result result,
-                 const char *roleAction = nullptr, Result cleanup = {"none", SAI_STATUS_SUCCESS});
+                 const std::vector<swss::FieldValueTuple> &configStatus = {},
+                 Result cleanup = {"none", SAI_STATUS_SUCCESS});
 
     swss::Table m_statusTable;
     std::string m_owner;
