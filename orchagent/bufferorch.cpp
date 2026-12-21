@@ -249,6 +249,9 @@ void BufferOrch::initFlexCounterGroupTable(void)
                                  "", // do not touch stats_mode
                                  BUFFER_POOL_PLUGIN_FIELD,
                                  bufferPoolWmSha);
+
+    setFlexCounterGroupParameter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP,
+                                 "10000", STATS_MODE_READ);
 }
 
 bool BufferOrch::isPortReady(const std::string& port_name) const
@@ -359,6 +362,38 @@ void BufferOrch::generateBufferPoolWatermarkCounterIdList(void)
     }
 
     m_isBufferPoolWatermarkCounterIdListGenerated = true;
+}
+
+void BufferOrch::updateBufferPoolOccupancyCounter(sai_object_id_t objectId, bool enabled)
+{
+    if (objectId == SAI_NULL_OBJECT_ID)
+    {
+        return;
+    }
+    const string key = BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP ":" + sai_serialize_object_id(objectId);
+    if (enabled)
+    {
+        startFlexCounterPolling(gSwitchId, key, sai_serialize_buffer_pool_stat(SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES),
+                                BUFFER_POOL_COUNTER_ID_LIST, STATS_MODE_READ);
+    }
+    else
+    {
+        stopFlexCounterPolling(gSwitchId, key);
+    }
+}
+
+void BufferOrch::setBufferPoolOccupancyCounterEnabled(bool enabled)
+{
+    if (m_bufferPoolOccupancyCounterEnabled == enabled)
+    {
+        return;
+    }
+
+    m_bufferPoolOccupancyCounterEnabled = enabled;
+    for (const auto &pool : getBufferPoolNameOidMap())
+    {
+        updateBufferPoolOccupancyCounter(pool.second.m_saiObjectId, enabled);
+    }
 }
 
 const object_reference_map &BufferOrch::getBufferPoolNameOidMap(void)
@@ -544,6 +579,10 @@ task_process_status BufferOrch::processBufferPool(KeyOpFieldsValuesTuple &tuple)
             // In pg and queue case, this mapping installment is deferred to FlexCounterOrch at a reception of field
             // "FLEX_COUNTER_STATUS"
             m_counterNameMapUpdater->setCounterNameMap(object_name, sai_object);
+            if (m_bufferPoolOccupancyCounterEnabled)
+            {
+                updateBufferPoolOccupancyCounter(sai_object, true);
+            }
         }
 
         // Only publish the result when shared headroom pool is enabled and it has been successfully applied to SAI
@@ -569,6 +608,10 @@ task_process_status BufferOrch::processBufferPool(KeyOpFieldsValuesTuple &tuple)
         if (SAI_NULL_OBJECT_ID != sai_object)
         {
             clearBufferPoolWatermarkCounterIdList(sai_object);
+            if (m_bufferPoolOccupancyCounterEnabled)
+            {
+                updateBufferPoolOccupancyCounter(sai_object, false);
+            }
             sai_status = sai_buffer_api->remove_buffer_pool(sai_object);
             if (SAI_STATUS_SUCCESS != sai_status)
             {
@@ -576,6 +619,10 @@ task_process_status BufferOrch::processBufferPool(KeyOpFieldsValuesTuple &tuple)
                 task_process_status handle_status = handleSaiRemoveStatus(SAI_API_BUFFER, sai_status);
                 if (handle_status != task_process_status::task_success)
                 {
+                    if (m_bufferPoolOccupancyCounterEnabled)
+                    {
+                        updateBufferPoolOccupancyCounter(sai_object, true);
+                    }
                     return handle_status;
                 }
             }
