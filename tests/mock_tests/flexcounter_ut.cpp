@@ -722,9 +722,17 @@ namespace flexcounter_test
         pool_oid = (*BufferOrch::m_buffer_type_maps[APP_BUFFER_POOL_TABLE_NAME])["ingress_lossless_pool"].m_saiObjectId;
         ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid, BUFFER_POOL_COUNTER_ID_LIST));
         const std::vector<FieldValueTuple> occupancyStats = {
-            {BUFFER_POOL_COUNTER_ID_LIST, "SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES"}
+            {BUFFER_POOL_COUNTER_ID_LIST, "SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES"},
+            {STATS_MODE_FIELD, STATS_MODE_READ}
         };
-        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid, occupancyStats));
+        const auto checkOccupancyStats = [&](sai_object_id_t oid) {
+            std::vector<FieldValueTuple> fields;
+            const auto key = BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP ":" + sai_serialize_object_id(oid);
+            ASSERT_TRUE(mockFlexCounterTable->get(key, fields));
+            EXPECT_EQ((std::set<FieldValueTuple>(fields.begin(), fields.end())),
+                      (std::set<FieldValueTuple>(occupancyStats.begin(), occupancyStats.end())));
+        };
+        checkOccupancyStats(pool_oid);
 
         Consumer *flexConsumer = dynamic_cast<Consumer *>(flexCounterOrch->getExecutor(CFG_FLEX_COUNTER_TABLE_NAME));
         ASSERT_NE(flexConsumer, nullptr);
@@ -739,7 +747,7 @@ namespace flexcounter_test
         occupancyUpdates = {{"BUFFER_POOL_OCCUPANCY", "SET", values}};
         flexConsumer->addToSync(occupancyUpdates);
         static_cast<Orch *>(flexCounterOrch)->doTask();
-        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid, occupancyStats));
+        checkOccupancyStats(pool_oid);
 
         Consumer *poolConsumer = dynamic_cast<Consumer *>(gBufferOrch->getExecutor(APP_BUFFER_POOL_TABLE_NAME));
         ASSERT_NE(poolConsumer, nullptr);
@@ -749,7 +757,7 @@ namespace flexcounter_test
         poolConsumer->addToSync(latePool);
         static_cast<Orch *>(gBufferOrch)->doTask();
         auto lateOid = gBufferOrch->getBufferPoolNameOidMap().at("late_pool").m_saiObjectId;
-        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, lateOid, occupancyStats));
+        checkOccupancyStats(lateOid);
         latePool = {{"late_pool", "DEL", {}}};
         poolConsumer->addToSync(latePool);
         static_cast<Orch *>(gBufferOrch)->doTask();

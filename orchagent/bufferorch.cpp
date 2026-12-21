@@ -374,7 +374,7 @@ void BufferOrch::updateBufferPoolOccupancyCounter(sai_object_id_t objectId, bool
     if (enabled)
     {
         startFlexCounterPolling(gSwitchId, key, sai_serialize_buffer_pool_stat(SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES),
-                                BUFFER_POOL_COUNTER_ID_LIST);
+                                BUFFER_POOL_COUNTER_ID_LIST, STATS_MODE_READ);
     }
     else
     {
