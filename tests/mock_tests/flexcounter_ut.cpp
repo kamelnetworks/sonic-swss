@@ -750,7 +750,8 @@ namespace flexcounter_test
                                           "SAI_QUEUE_STAT_DROPPED_TRIM_PACKETS,"
                                           "SAI_QUEUE_STAT_TRIM_PACKETS,"
                                           "SAI_QUEUE_STAT_DROPPED_BYTES,SAI_QUEUE_STAT_DROPPED_PACKETS,"
-                                          "SAI_QUEUE_STAT_BYTES,SAI_QUEUE_STAT_PACKETS"
+                                          "SAI_QUEUE_STAT_BYTES,SAI_QUEUE_STAT_PACKETS,"
+                                          "SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES"
                                          }
                                      }));
         auto oid = firstPort.m_port_id;
