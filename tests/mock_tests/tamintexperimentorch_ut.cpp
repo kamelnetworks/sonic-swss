@@ -1,4 +1,7 @@
+#include <algorithm>
+
 #include <gtest/gtest.h>
+#include <saitamextensions.h>
 
 #include "orch.h"
 
@@ -71,4 +74,372 @@ TEST(TamIntExperimentOrchTest, AclRoleActionsAndOptionalProtocol)
 
     EXPECT_EQ(Fixture::parseRoleAction(""), Fixture::RoleAction::Invalid);
     EXPECT_EQ(Fixture::parseRoleAction("replace"), Fixture::RoleAction::Invalid);
+}
+
+extern sai_tam_api_t *sai_tam_api;
+extern sai_acl_api_t *sai_acl_api;
+extern sai_switch_api_t *sai_switch_api;
+extern sai_port_api_t *sai_port_api;
+extern sai_samplepacket_api_t *sai_samplepacket_api;
+extern sai_object_id_t gSwitchId;
+
+namespace
+{
+class TamIntGraphTest : public ::testing::Test
+{
+protected:
+    using Fixture = TamIntExperimentOrch;
+    static constexpr sai_object_id_t reportId = 101;
+    static constexpr sai_object_id_t sampleId = 102;
+    static constexpr sai_object_id_t intId = 103;
+    static constexpr sai_object_id_t tableId = 104;
+    static constexpr sai_object_id_t entryId = 105;
+    static constexpr sai_object_id_t ingressPort = 106;
+
+    static TamIntGraphTest *active;
+    sai_tam_api_t tam{};
+    sai_acl_api_t acl{};
+    sai_switch_api_t sw{};
+    sai_port_api_t port{};
+    sai_samplepacket_api_t sample{};
+    sai_tam_api_t *oldTam = sai_tam_api;
+    sai_acl_api_t *oldAcl = sai_acl_api;
+    sai_switch_api_t *oldSwitch = sai_switch_api;
+    sai_port_api_t *oldPort = sai_port_api;
+    sai_samplepacket_api_t *oldSample = sai_samplepacket_api;
+    Fixture::Graph graph;
+    std::vector<std::string> calls;
+    std::string failAt;
+    sai_object_id_t boundAcl = SAI_NULL_OBJECT_ID;
+    bool usePort = true;
+    bool useExtension = true;
+    uint32_t rate = 1;
+
+    static sai_status_t invoke(const char *name)
+    {
+        active->calls.emplace_back(name);
+        return active->failAt == name ? SAI_STATUS_FAILURE : SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t createObject(const char *name, sai_object_id_t *oid, sai_object_id_t value)
+    {
+        // sairedis may populate the output VID even when create fails.
+        *oid = value;
+        return invoke(name);
+    }
+
+    static const sai_attribute_t *find(uint32_t count, const sai_attribute_t *attrs, sai_attr_id_t id)
+    {
+        const auto end = attrs + count;
+        const auto attr = std::find_if(attrs, end, [id](const sai_attribute_t &item) { return item.id == id; });
+        return attr == end ? nullptr : attr;
+    }
+
+    static sai_status_t readBinding(sai_attr_id_t id, uint32_t count, sai_attribute_t *attrs)
+    {
+        EXPECT_EQ(count, 1u);
+        EXPECT_EQ(attrs[0].id, id);
+        attrs[0].value.oid = active->boundAcl;
+        return invoke("read_ingress_acl");
+    }
+
+    static sai_status_t writeBinding(sai_attr_id_t id, const sai_attribute_t *attr)
+    {
+        EXPECT_EQ(attr->id, id);
+        EXPECT_TRUE(attr->value.oid == SAI_NULL_OBJECT_ID || attr->value.oid == tableId);
+        auto status = invoke(attr->value.oid ? "bind_ingress_acl" : "unbind_ingress_acl");
+        if (status == SAI_STATUS_SUCCESS)
+            active->boundAcl = attr->value.oid;
+        return status;
+    }
+
+    void SetUp() override
+    {
+        active = this;
+        sai_tam_api = &tam;
+        sai_acl_api = &acl;
+        sai_switch_api = &sw;
+        sai_port_api = &port;
+        sai_samplepacket_api = &sample;
+
+        port.get_port_attribute = [](sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
+            EXPECT_TRUE(active->usePort);
+            EXPECT_EQ(oid, ingressPort);
+            return readBinding(SAI_PORT_ATTR_INGRESS_ACL, count, attrs);
+        };
+        port.set_port_attribute = [](sai_object_id_t oid, const sai_attribute_t *attr) {
+            EXPECT_TRUE(active->usePort);
+            EXPECT_EQ(oid, ingressPort);
+            return writeBinding(SAI_PORT_ATTR_INGRESS_ACL, attr);
+        };
+        sw.get_switch_attribute = [](sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
+            EXPECT_FALSE(active->usePort);
+            EXPECT_EQ(oid, gSwitchId);
+            return readBinding(SAI_SWITCH_ATTR_INGRESS_ACL, count, attrs);
+        };
+        sw.set_switch_attribute = [](sai_object_id_t oid, const sai_attribute_t *attr) {
+            EXPECT_FALSE(active->usePort);
+            EXPECT_EQ(oid, gSwitchId);
+            return writeBinding(SAI_SWITCH_ATTR_INGRESS_ACL, attr);
+        };
+        tam.create_tam_report = [](sai_object_id_t *oid, sai_object_id_t, uint32_t, const sai_attribute_t *) {
+            return createObject("create_tam_report", oid, reportId);
+        };
+        sample.create_samplepacket = [](sai_object_id_t *oid, sai_object_id_t, uint32_t count,
+                                        const sai_attribute_t *attrs) {
+            EXPECT_EQ(count, 3u);
+            const auto type = find(count, attrs, SAI_SAMPLEPACKET_ATTR_TYPE);
+            const auto mode = find(count, attrs, SAI_SAMPLEPACKET_ATTR_MODE);
+            const auto rateAttr = find(count, attrs, SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE);
+            EXPECT_TRUE(type && type->value.s32 == SAI_SAMPLEPACKET_TYPE_SLOW_PATH);
+            EXPECT_TRUE(mode && mode->value.s32 == SAI_SAMPLEPACKET_MODE_EXCLUSIVE);
+            EXPECT_TRUE(rateAttr && rateAttr->value.u32 == active->rate);
+            return createObject("create_samplepacket", oid, sampleId);
+        };
+        tam.create_tam_int = [](sai_object_id_t *oid, sai_object_id_t, uint32_t count,
+                                const sai_attribute_t *attrs) {
+            const auto protocol = find(count, attrs, SAI_TAM_INT_ATTR_INT_PRESENCE_L3_PROTOCOL);
+            const auto eappReport = find(count, attrs, SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID);
+            const auto sampler = find(count, attrs, SAI_TAM_INT_ATTR_INGRESS_SAMPLEPACKET_ENABLE);
+            EXPECT_TRUE(protocol && protocol->value.u8 == 253);
+            EXPECT_EQ(eappReport != nullptr, active->useExtension);
+            EXPECT_EQ(sampler != nullptr, active->rate != 0);
+            if (sampler)
+            {
+                EXPECT_EQ(sampler->value.oid, sampleId);
+            }
+            return createObject("create_tam_int", oid, intId);
+        };
+        acl.create_acl_table = [](sai_object_id_t *oid, sai_object_id_t, uint32_t count,
+                                  const sai_attribute_t *attrs) {
+            const auto points = find(count, attrs, SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST);
+            const auto actions = find(count, attrs, SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST);
+            const auto expected = active->usePort ? SAI_ACL_BIND_POINT_TYPE_PORT : SAI_ACL_BIND_POINT_TYPE_SWITCH;
+            EXPECT_TRUE(points && points->value.s32list.count == 1 && points->value.s32list.list[0] == expected);
+            EXPECT_TRUE(actions && actions->value.s32list.count == 1 &&
+                        actions->value.s32list.list[0] == SAI_ACL_ACTION_TYPE_TAM_INT_OBJECT);
+            return createObject("create_acl_table", oid, tableId);
+        };
+        acl.create_acl_entry = [](sai_object_id_t *oid, sai_object_id_t, uint32_t count,
+                                  const sai_attribute_t *attrs) {
+            const auto table = find(count, attrs, SAI_ACL_ENTRY_ATTR_TABLE_ID);
+            const auto match = find(count, attrs, SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL);
+            EXPECT_TRUE(table && table->value.oid == tableId);
+            EXPECT_TRUE(match && match->value.aclfield.data.u8 == 17);
+            return createObject("create_acl_entry", oid, entryId);
+        };
+        acl.remove_acl_entry = [](sai_object_id_t oid) {
+            EXPECT_EQ(oid, entryId);
+            return invoke("remove_acl_entry");
+        };
+        acl.remove_acl_table = [](sai_object_id_t oid) {
+            EXPECT_EQ(oid, tableId);
+            return invoke("remove_acl_table");
+        };
+        tam.remove_tam_int = [](sai_object_id_t oid) {
+            EXPECT_EQ(oid, intId);
+            return invoke("remove_tam_int");
+        };
+        sample.remove_samplepacket = [](sai_object_id_t oid) {
+            EXPECT_EQ(oid, sampleId);
+            return invoke("remove_samplepacket");
+        };
+        tam.remove_tam_report = [](sai_object_id_t oid) {
+            EXPECT_EQ(oid, reportId);
+            return invoke("remove_tam_report");
+        };
+    }
+
+    void TearDown() override
+    {
+        sai_tam_api = oldTam;
+        sai_acl_api = oldAcl;
+        sai_switch_api = oldSwitch;
+        sai_port_api = oldPort;
+        sai_samplepacket_api = oldSample;
+        active = nullptr;
+    }
+
+    Fixture::Result apply(Fixture::Result &cleanup)
+    {
+        return graph.apply("test", SAI_TAM_REPORT_TYPE_VENDOR_EXTN, 34, 253, 17, useExtension,
+                           Fixture::RoleAction::Insert, false, usePort ? ingressPort : SAI_NULL_OBJECT_ID,
+                           rate, cleanup);
+    }
+
+    void expectEmpty() const
+    {
+        EXPECT_EQ(graph.report, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(graph.sampler, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(graph.tamInt, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(graph.table, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(graph.entry, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(graph.port, SAI_NULL_OBJECT_ID);
+    }
+};
+
+TamIntGraphTest *TamIntGraphTest::active = nullptr;
+constexpr sai_object_id_t TamIntGraphTest::reportId;
+constexpr sai_object_id_t TamIntGraphTest::sampleId;
+constexpr sai_object_id_t TamIntGraphTest::intId;
+constexpr sai_object_id_t TamIntGraphTest::tableId;
+constexpr sai_object_id_t TamIntGraphTest::entryId;
+constexpr sai_object_id_t TamIntGraphTest::ingressPort;
+
+const std::vector<std::string> createCalls = {
+    "read_ingress_acl", "create_tam_report", "create_samplepacket", "create_tam_int",
+    "create_acl_table", "create_acl_entry", "bind_ingress_acl",
+};
+
+const std::vector<std::string> removeCalls = {
+    "read_ingress_acl", "unbind_ingress_acl", "remove_acl_entry", "remove_acl_table",
+    "remove_tam_int", "remove_samplepacket", "remove_tam_report",
+};
+
+TEST_F(TamIntGraphTest, PortSamplerCreateAndDeleteOrder)
+{
+    Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+    ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(calls, createCalls);
+    EXPECT_EQ(graph.port, ingressPort);
+    EXPECT_EQ(graph.sampler, sampleId);
+    EXPECT_EQ(boundAcl, tableId);
+
+    calls.clear();
+    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(calls, removeCalls);
+    EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+    expectEmpty();
+}
+
+TEST_F(TamIntGraphTest, CreateFailureRollsBackAtEveryStage)
+{
+    const std::vector<std::vector<std::string>> rollback = {
+        {}, {}, {"remove_tam_report"}, {"remove_samplepacket", "remove_tam_report"},
+        {"remove_tam_int", "remove_samplepacket", "remove_tam_report"},
+        {"remove_acl_table", "remove_tam_int", "remove_samplepacket", "remove_tam_report"},
+        {"remove_acl_entry", "remove_acl_table", "remove_tam_int", "remove_samplepacket", "remove_tam_report"},
+    };
+    ASSERT_EQ(rollback.size(), createCalls.size());
+    for (size_t stage = 0; stage < createCalls.size(); ++stage)
+    {
+        SCOPED_TRACE(createCalls[stage]);
+        Fixture::Result cleanup{"none", SAI_STATUS_FAILURE};
+        failAt = createCalls[stage];
+        calls.clear();
+
+        const auto result = apply(cleanup);
+        EXPECT_STREQ(result.stage, failAt.c_str());
+        EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
+        EXPECT_EQ(cleanup.status, SAI_STATUS_SUCCESS);
+
+        std::vector<std::string> expected(createCalls.begin(), createCalls.begin() +
+                                          static_cast<std::ptrdiff_t>(stage + 1));
+        expected.insert(expected.end(), rollback[stage].begin(), rollback[stage].end());
+        EXPECT_EQ(calls, expected);
+        EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+        expectEmpty();
+    }
+}
+
+TEST_F(TamIntGraphTest, CleanupCanRetryEveryFailureStage)
+{
+    for (size_t stage = 0; stage < removeCalls.size(); ++stage)
+    {
+        SCOPED_TRACE(removeCalls[stage]);
+        Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+        ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+        failAt = removeCalls[stage];
+        calls.clear();
+        const auto result = graph.remove();
+        EXPECT_STREQ(result.stage, failAt.c_str());
+        EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
+        const auto end = removeCalls.begin() + static_cast<std::ptrdiff_t>(stage + 1);
+        EXPECT_EQ(calls, (std::vector<std::string>(removeCalls.begin(), end)));
+
+        failAt.clear();
+        calls.clear();
+        ASSERT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+        const auto retryStage = stage <= 1 ? 0 : stage;
+        EXPECT_EQ(calls, (std::vector<std::string>(
+            removeCalls.begin() + static_cast<std::ptrdiff_t>(retryStage), removeCalls.end())));
+        EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+        expectEmpty();
+    }
+}
+
+TEST_F(TamIntGraphTest, RefusesAnOccupiedPortBeforeCreatingObjects)
+{
+    boundAcl = 999;
+    Fixture::Result cleanup{"none", SAI_STATUS_FAILURE};
+    const auto result = apply(cleanup);
+    EXPECT_STREQ(result.stage, "ingress_acl_busy");
+    EXPECT_EQ(result.status, SAI_STATUS_OBJECT_IN_USE);
+    EXPECT_EQ(cleanup.status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(calls, (std::vector<std::string>{"read_ingress_acl"}));
+    EXPECT_EQ(boundAcl, 999u);
+    expectEmpty();
+}
+
+TEST_F(TamIntGraphTest, SwitchBindWithoutSamplingOrExtension)
+{
+    usePort = false;
+    useExtension = false;
+    rate = 0;
+    Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+    ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+    auto expected = createCalls;
+    expected.erase(expected.begin() + 2);
+    EXPECT_EQ(calls, expected);
+    EXPECT_EQ(graph.sampler, SAI_NULL_OBJECT_ID);
+
+    calls.clear();
+    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    expected = removeCalls;
+    expected.erase(expected.begin() + 5);
+    EXPECT_EQ(calls, expected);
+    expectEmpty();
+}
+
+TEST_F(TamIntGraphTest, PortBindWithoutSampling)
+{
+    rate = 0;
+    Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+    ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+    auto expected = createCalls;
+    expected.erase(expected.begin() + 2);
+    EXPECT_EQ(calls, expected);
+    EXPECT_EQ(graph.port, ingressPort);
+    EXPECT_EQ(graph.sampler, SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(boundAcl, tableId);
+    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+    expectEmpty();
+}
+
+TEST_F(TamIntGraphTest, SamplerRemainsInCreateListWithoutReportExtension)
+{
+    useExtension = false;
+    Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+    ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(calls, createCalls);
+    EXPECT_EQ(graph.sampler, sampleId);
+    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    expectEmpty();
+}
+
+TEST(TamIntExperimentOrchTest, SampleRateRange)
+{
+    uint32_t rate = 0;
+    EXPECT_TRUE(TamIntExperimentOrch::parseSampleRate("0", rate));
+    EXPECT_EQ(rate, 0u);
+    EXPECT_TRUE(TamIntExperimentOrch::parseSampleRate("1", rate));
+    EXPECT_EQ(rate, 1u);
+    EXPECT_TRUE(TamIntExperimentOrch::parseSampleRate("2147483647", rate));
+    EXPECT_EQ(rate, 2147483647u);
+    EXPECT_FALSE(TamIntExperimentOrch::parseSampleRate("2147483648", rate));
+    EXPECT_FALSE(TamIntExperimentOrch::parseSampleRate("4294967296", rate));
+    EXPECT_FALSE(TamIntExperimentOrch::parseSampleRate("-1", rate));
+    EXPECT_FALSE(TamIntExperimentOrch::parseSampleRate("", rate));
+}
 }

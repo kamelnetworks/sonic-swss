@@ -31,19 +31,39 @@ private:
     static RoleAction parseRoleAction(const std::string &role);
     static AclRule makeAclRule(sai_object_id_t tamInt, int32_t matchProtocol, RoleAction role, bool tableRoleAction);
 
+    static bool parseSampleRate(const std::string &text, uint32_t &rate);
+
+    struct Graph
+    {
+        Result apply(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
+                     int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
+                     sai_object_id_t bindPort, uint32_t sampleRate, Result &cleanup);
+        Result remove();
+
+        sai_object_id_t report = SAI_NULL_OBJECT_ID;
+        sai_object_id_t sampler = SAI_NULL_OBJECT_ID;
+        sai_object_id_t tamInt = SAI_NULL_OBJECT_ID;
+        sai_object_id_t table = SAI_NULL_OBJECT_ID;
+        sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+        sai_object_id_t port = SAI_NULL_OBJECT_ID;
+
+    private:
+        Result create(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
+                      int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
+                      uint32_t sampleRate);
+        sai_status_t getIngressAcl(sai_attribute_t &attr) const;
+        sai_status_t setIngressAcl(const sai_attribute_t &attr) const;
+
+        sai_object_id_t originalIngress = SAI_NULL_OBJECT_ID;
+        bool bound = false;
+    };
+
     void doTask(Consumer &consumer) override;
-    Result create(int32_t reportType, uint32_t deviceId, uint8_t protocol,
-                  int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction);
-    Result remove();
     void publish(const std::string &key, const char *state, Result result,
                  const std::vector<swss::FieldValueTuple> &configStatus = {},
                  Result cleanup = {"none", SAI_STATUS_SUCCESS});
 
     swss::Table m_statusTable;
     std::string m_owner;
-    sai_object_id_t m_report = SAI_NULL_OBJECT_ID;
-    sai_object_id_t m_int = SAI_NULL_OBJECT_ID;
-    sai_object_id_t m_table = SAI_NULL_OBJECT_ID;
-    sai_object_id_t m_entry = SAI_NULL_OBJECT_ID;
-    bool m_bound = false;
+    Graph m_graph;
 };

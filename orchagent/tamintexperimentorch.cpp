@@ -14,6 +14,8 @@
 extern sai_tam_api_t *sai_tam_api;
 extern sai_acl_api_t *sai_acl_api;
 extern sai_switch_api_t *sai_switch_api;
+extern sai_port_api_t *sai_port_api;
+extern sai_samplepacket_api_t *sai_samplepacket_api;
 extern sai_object_id_t gSwitchId;
 extern sai_redis_communication_mode_t gRedisCommunicationMode;
 extern PortsOrch *gPortsOrch;
@@ -99,29 +101,84 @@ TamIntExperimentOrch::AclRule TamIntExperimentOrch::makeAclRule(
     return rule;
 }
 
-TamIntExperimentOrch::Result TamIntExperimentOrch::create(
-        int32_t reportType, uint32_t deviceId, uint8_t protocol,
-        int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction)
+bool TamIntExperimentOrch::parseSampleRate(const std::string &text, uint32_t &rate)
+{
+    return parseNumber(text, std::numeric_limits<int32_t>::max(), rate);
+}
+
+sai_status_t TamIntExperimentOrch::Graph::getIngressAcl(sai_attribute_t &attr) const
+{
+    if (port == SAI_NULL_OBJECT_ID)
+    {
+        attr.id = SAI_SWITCH_ATTR_INGRESS_ACL;
+        return sai_switch_api->get_switch_attribute(gSwitchId, 1, &attr);
+    }
+    attr.id = SAI_PORT_ATTR_INGRESS_ACL;
+    return sai_port_api->get_port_attribute(port, 1, &attr);
+}
+
+sai_status_t TamIntExperimentOrch::Graph::setIngressAcl(const sai_attribute_t &attr) const
+{
+    if (port == SAI_NULL_OBJECT_ID)
+        return sai_switch_api->set_switch_attribute(gSwitchId, &attr);
+    return sai_port_api->set_port_attribute(port, &attr);
+}
+
+TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
+        const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
+        int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
+        sai_object_id_t bindPort, uint32_t sampleRate, Result &cleanup)
+{
+    port = bindPort;
+    auto result = create(key, reportType, deviceId, protocol, matchProtocol, extension,
+                         role, tableRoleAction, sampleRate);
+    if (result.status != SAI_STATUS_SUCCESS)
+        cleanup = remove();
+    return result;
+}
+
+TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
+        const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
+        int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
+        uint32_t sampleRate)
 {
     sai_attribute_t ingress{};
-    ingress.id = SAI_SWITCH_ATTR_INGRESS_ACL;
-    auto status = sai_switch_api->get_switch_attribute(gSwitchId, 1, &ingress);
+    auto status = getIngressAcl(ingress);
     if (status != SAI_STATUS_SUCCESS)
         return {"read_ingress_acl", status};
     if (ingress.value.oid != SAI_NULL_OBJECT_ID)
         return {"ingress_acl_busy", SAI_STATUS_OBJECT_IN_USE};
+    originalIngress = ingress.value.oid;
 
-    sai_attribute_t report{};
-    report.id = SAI_TAM_REPORT_ATTR_TYPE;
-    report.value.s32 = reportType;
-    status = sai_tam_api->create_tam_report(&m_report, gSwitchId, 1, &report);
+    sai_attribute_t reportAttr{};
+    reportAttr.id = SAI_TAM_REPORT_ATTR_TYPE;
+    reportAttr.value.s32 = reportType;
+    status = sai_tam_api->create_tam_report(&report, gSwitchId, 1, &reportAttr);
     if (status != SAI_STATUS_SUCCESS)
     {
-        m_report = SAI_NULL_OBJECT_ID;
+        report = SAI_NULL_OBJECT_ID;
         return {"create_tam_report", status};
     }
 
-    std::array<sai_attribute_t, 7> intAttrs{};
+    if (sampleRate != 0)
+    {
+        std::array<sai_attribute_t, 3> sampleAttrs{};
+        sampleAttrs[0].id = SAI_SAMPLEPACKET_ATTR_TYPE;
+        sampleAttrs[0].value.s32 = SAI_SAMPLEPACKET_TYPE_SLOW_PATH;
+        sampleAttrs[1].id = SAI_SAMPLEPACKET_ATTR_MODE;
+        sampleAttrs[1].value.s32 = SAI_SAMPLEPACKET_MODE_EXCLUSIVE;
+        sampleAttrs[2].id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+        sampleAttrs[2].value.u32 = sampleRate;
+        status = sai_samplepacket_api->create_samplepacket(&sampler, gSwitchId,
+                                                            sampleAttrs.size(), sampleAttrs.data());
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            sampler = SAI_NULL_OBJECT_ID;
+            return {"create_samplepacket", status};
+        }
+    }
+
+    std::array<sai_attribute_t, 8> intAttrs{};
     intAttrs[0].id = SAI_TAM_INT_ATTR_TYPE;
     intAttrs[0].value.s32 = SAI_TAM_INT_TYPE_IFA2;
     intAttrs[1].id = SAI_TAM_INT_ATTR_DEVICE_ID;
@@ -133,20 +190,30 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::create(
     intAttrs[4].id = SAI_TAM_INT_ATTR_INLINE;
     intAttrs[4].value.booldata = false;
     intAttrs[5].id = SAI_TAM_INT_ATTR_REPORT_ID;
-    intAttrs[5].value.oid = m_report;
-    intAttrs[6].id = SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID;
-    intAttrs[6].value.oid = m_report;
-    status = sai_tam_api->create_tam_int(&m_int, gSwitchId,
-                                         static_cast<uint32_t>(intAttrs.size()) - (extension ? 0u : 1u),
-                                         intAttrs.data());
+    intAttrs[5].value.oid = report;
+    uint32_t intAttrCount = 6;
+    if (extension)
+    {
+        auto &attr = intAttrs[intAttrCount++];
+        attr.id = SAI_TAM_INT_ATTR_EXTENSIONS_REPORT_ID;
+        attr.value.oid = report;
+    }
+    if (sampler != SAI_NULL_OBJECT_ID)
+    {
+        auto &attr = intAttrs[intAttrCount++];
+        attr.id = SAI_TAM_INT_ATTR_INGRESS_SAMPLEPACKET_ENABLE;
+        attr.value.oid = sampler;
+    }
+    status = sai_tam_api->create_tam_int(&tamInt, gSwitchId, intAttrCount, intAttrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
-        m_int = SAI_NULL_OBJECT_ID;
+        tamInt = SAI_NULL_OBJECT_ID;
         return {"create_tam_int", status};
     }
 
-    int32_t bindPoint = SAI_ACL_BIND_POINT_TYPE_SWITCH;
-    auto rule = makeAclRule(m_int, matchProtocol, role, tableRoleAction);
+    int32_t bindPoint = port == SAI_NULL_OBJECT_ID ?
+        SAI_ACL_BIND_POINT_TYPE_SWITCH : SAI_ACL_BIND_POINT_TYPE_PORT;
+    auto rule = makeAclRule(tamInt, matchProtocol, role, tableRoleAction);
     std::array<sai_attribute_t, 4> tableAttrs{};
     tableAttrs[0].id = SAI_ACL_TABLE_ATTR_ACL_STAGE;
     tableAttrs[0].value.s32 = SAI_ACL_STAGE_INGRESS;
@@ -160,47 +227,46 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::create(
         tableAttrs[tableAttrCount].id = SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL;
         tableAttrs[tableAttrCount++].value.booldata = true;
     }
-    status = sai_acl_api->create_acl_table(&m_table, gSwitchId, tableAttrCount, tableAttrs.data());
+    status = sai_acl_api->create_acl_table(&table, gSwitchId, tableAttrCount, tableAttrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
-        m_table = SAI_NULL_OBJECT_ID;
+        table = SAI_NULL_OBJECT_ID;
         return {"create_acl_table", status};
     }
 
-    rule.entryAttrs[0].value.oid = m_table;
-    SWSS_LOG_NOTICE("TAM INT experiment %s: entering create_acl_entry", m_owner.c_str());
-    status = sai_acl_api->create_acl_entry(&m_entry, gSwitchId, rule.entryAttrCount, rule.entryAttrs.data());
+    rule.entryAttrs[0].value.oid = table;
+    SWSS_LOG_NOTICE("TAM INT experiment %s: entering create_acl_entry", key.c_str());
+    status = sai_acl_api->create_acl_entry(&entry, gSwitchId, rule.entryAttrCount, rule.entryAttrs.data());
     SWSS_LOG_NOTICE("TAM INT experiment %s: create_acl_entry returned %s",
-                    m_owner.c_str(), sai_serialize_status(status).c_str());
+                    key.c_str(), sai_serialize_status(status).c_str());
     if (status != SAI_STATUS_SUCCESS)
     {
-        m_entry = SAI_NULL_OBJECT_ID;
+        entry = SAI_NULL_OBJECT_ID;
         return {"create_acl_entry", status};
     }
 
-    ingress.value.oid = m_table;
-    status = sai_switch_api->set_switch_attribute(gSwitchId, &ingress);
-    m_bound = status == SAI_STATUS_SUCCESS;
+    ingress.value.oid = table;
+    status = setIngressAcl(ingress);
+    bound = status == SAI_STATUS_SUCCESS;
     return {"bind_ingress_acl", status};
 }
 
-TamIntExperimentOrch::Result TamIntExperimentOrch::remove()
+TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove()
 {
-    if (m_bound)
+    if (bound)
     {
         sai_attribute_t ingress{};
-        ingress.id = SAI_SWITCH_ATTR_INGRESS_ACL;
-        auto status = sai_switch_api->get_switch_attribute(gSwitchId, 1, &ingress);
+        auto status = getIngressAcl(ingress);
         if (status != SAI_STATUS_SUCCESS)
             return {"read_ingress_acl", status};
-        if (ingress.value.oid == m_table)
+        if (ingress.value.oid == table)
         {
-            ingress.value.oid = SAI_NULL_OBJECT_ID;
-            status = sai_switch_api->set_switch_attribute(gSwitchId, &ingress);
+            ingress.value.oid = originalIngress;
+            status = setIngressAcl(ingress);
             if (status != SAI_STATUS_SUCCESS)
                 return {"unbind_ingress_acl", status};
         }
-        m_bound = false;
+        bound = false;
     }
 
     auto removeObject = [](sai_object_id_t &oid, sai_status_t (*removeFn)(sai_object_id_t)) -> sai_status_t
@@ -216,20 +282,26 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::remove()
         return status;
     };
 
-    auto status = removeObject(m_entry, sai_acl_api->remove_acl_entry);
+    auto status = removeObject(entry, sai_acl_api->remove_acl_entry);
     if (status != SAI_STATUS_SUCCESS)
         return {"remove_acl_entry", status};
-    status = removeObject(m_table, sai_acl_api->remove_acl_table);
+    status = removeObject(table, sai_acl_api->remove_acl_table);
     if (status != SAI_STATUS_SUCCESS)
         return {"remove_acl_table", status};
-    status = removeObject(m_int, sai_tam_api->remove_tam_int);
+    status = removeObject(tamInt, sai_tam_api->remove_tam_int);
     if (status != SAI_STATUS_SUCCESS)
         return {"remove_tam_int", status};
-    status = removeObject(m_report, sai_tam_api->remove_tam_report);
+    if (sampler != SAI_NULL_OBJECT_ID)
+    {
+        status = removeObject(sampler, sai_samplepacket_api->remove_samplepacket);
+        if (status != SAI_STATUS_SUCCESS)
+            return {"remove_samplepacket", status};
+    }
+    status = removeObject(report, sai_tam_api->remove_tam_report);
     if (status != SAI_STATUS_SUCCESS)
         return {"remove_tam_report", status};
 
-    m_owner.clear();
+    port = SAI_NULL_OBJECT_ID;
     return {"remove_graph", SAI_STATUS_SUCCESS};
 }
 
@@ -246,10 +318,12 @@ void TamIntExperimentOrch::publish(const std::string &key, const char *state,
         {"sai_status", status},
         {"cleanup_stage", cleanup.stage},
         {"cleanup_sai_status", cleanupStatus},
-        {"report_oid", sai_serialize_object_id(ownsGraph ? m_report : SAI_NULL_OBJECT_ID)},
-        {"int_oid", sai_serialize_object_id(ownsGraph ? m_int : SAI_NULL_OBJECT_ID)},
-        {"table_oid", sai_serialize_object_id(ownsGraph ? m_table : SAI_NULL_OBJECT_ID)},
-        {"entry_oid", sai_serialize_object_id(ownsGraph ? m_entry : SAI_NULL_OBJECT_ID)},
+        {"bind_port_oid", sai_serialize_object_id(ownsGraph ? m_graph.port : SAI_NULL_OBJECT_ID)},
+        {"samplepacket_oid", sai_serialize_object_id(ownsGraph ? m_graph.sampler : SAI_NULL_OBJECT_ID)},
+        {"report_oid", sai_serialize_object_id(ownsGraph ? m_graph.report : SAI_NULL_OBJECT_ID)},
+        {"int_oid", sai_serialize_object_id(ownsGraph ? m_graph.tamInt : SAI_NULL_OBJECT_ID)},
+        {"table_oid", sai_serialize_object_id(ownsGraph ? m_graph.table : SAI_NULL_OBJECT_ID)},
+        {"entry_oid", sai_serialize_object_id(ownsGraph ? m_graph.entry : SAI_NULL_OBJECT_ID)},
     };
     fields.insert(fields.end(), configStatus.begin(), configStatus.end());
     m_statusTable.set(key, fields);
@@ -272,7 +346,10 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
 
         if (op == DEL_COMMAND)
         {
-            auto result = key == m_owner ? remove() : Result{"remove_graph", SAI_STATUS_SUCCESS};
+            const bool ownsGraph = key == m_owner;
+            auto result = ownsGraph ? m_graph.remove() : Result{"remove_graph", SAI_STATUS_SUCCESS};
+            if (ownsGraph && result.status == SAI_STATUS_SUCCESS)
+                m_owner.clear();
             publish(key, result.status == SAI_STATUS_SUCCESS ? "deleted" : "cleanup_failed", result);
         }
         else if (op == SET_COMMAND && key != m_owner)
@@ -285,6 +362,11 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
             const auto roleField = findField("role_action");
             const auto tableRoleField = findField("table_role_action");
             const auto matchField = findField("match_protocol");
+            const auto portField = findField("bind_port");
+            const auto sampleField = findField("sample_rate");
+            uint32_t sampleRate = 0;
+            const bool validSampleRate = sampleField == fields.end() ||
+                parseSampleRate(fvValue(*sampleField), sampleRate);
             const auto roleAction = roleField == fields.end() ? "none" : fvValue(*roleField);
             const auto tableRoleAction = tableRoleField == fields.end() ? "false" : fvValue(*tableRoleField);
             const auto role = parseRoleAction(roleAction);
@@ -292,13 +374,17 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                 {"role_action", roleAction},
                 {"table_role_action", tableRoleAction},
                 {"match_protocol", matchField == fields.end() ? "none" : fvValue(*matchField)},
+                {"bind_port", portField == fields.end() ? "none" : fvValue(*portField)},
+                {"sample_rate", sampleField == fields.end() ? "0" : fvValue(*sampleField)},
             };
 
             if (!m_owner.empty())
             {
                 publish(key, "failed", {"experiment_busy", SAI_STATUS_OBJECT_IN_USE}, configStatus);
             }
-            else if (!sai_tam_api || !sai_acl_api || !sai_switch_api ||
+            else if (!sai_tam_api || !sai_acl_api ||
+                     (portField == fields.end() ? !sai_switch_api : !sai_port_api) ||
+                     (sampleRate != 0 && !sai_samplepacket_api) ||
                      gRedisCommunicationMode == SAI_REDIS_COMMUNICATION_MODE_REDIS_ASYNC)
             {
                 publish(key, "failed", {"requires_synchronous_sai", SAI_STATUS_NOT_SUPPORTED}, configStatus);
@@ -336,22 +422,35 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                 }
 
                 if (key.empty() || !validDeviceId || !validProtocol || reportType < 0 ||
-                    !validMatchProtocol || !validTableRoleAction || role == RoleAction::Invalid ||
+                    !validMatchProtocol || !validTableRoleAction || !validSampleRate || role == RoleAction::Invalid ||
                     (extension != "true" && extension != "false"))
                 {
                     publish(key, "failed", {"validate_config", SAI_STATUS_INVALID_PARAMETER}, configStatus);
                 }
                 else
                 {
+                    Port bindPort;
+                    if (portField != fields.end() &&
+                        (!gPortsOrch->getPort(fvValue(*portField), bindPort) ||
+                         bindPort.m_type != Port::PHY || bindPort.m_port_id == SAI_NULL_OBJECT_ID))
+                    {
+                        publish(key, "failed", {"resolve_bind_port", SAI_STATUS_INVALID_PARAMETER}, configStatus);
+                        pending.erase(it);
+                        continue;
+                    }
+
                     m_owner = key;
-                    auto result = create(reportType, deviceId, static_cast<uint8_t>(protocol),
-                                         matchField == fields.end() ? noProtocolMatch : static_cast<int32_t>(matchProtocol),
-                                         extension == "true", role, tableRoleAction == "true");
+                    Result cleanup{"none", SAI_STATUS_SUCCESS};
+                    auto result = m_graph.apply(key, reportType, deviceId, static_cast<uint8_t>(protocol),
+                            matchField == fields.end() ? noProtocolMatch : static_cast<int32_t>(matchProtocol),
+                            extension == "true", role, tableRoleAction == "true",
+                            portField == fields.end() ? SAI_NULL_OBJECT_ID : bindPort.m_port_id, sampleRate, cleanup);
                     if (result.status == SAI_STATUS_SUCCESS)
                         publish(key, "active", result, configStatus);
                     else
                     {
-                        auto cleanup = remove();
+                        if (cleanup.status == SAI_STATUS_SUCCESS)
+                            m_owner.clear();
                         publish(key, cleanup.status == SAI_STATUS_SUCCESS ? "failed" : "cleanup_failed",
                                 result, configStatus, cleanup);
                     }
