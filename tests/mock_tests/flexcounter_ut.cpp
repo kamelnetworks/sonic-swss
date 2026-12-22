@@ -642,6 +642,7 @@ namespace flexcounter_test
         flexCounterCfg.set("PG_DROP", values);
         flexCounterCfg.set("PORT", values);
         flexCounterCfg.set("BUFFER_POOL_WATERMARK", values);
+        flexCounterCfg.set("BUFFER_POOL_OCCUPANCY", values);
         flexCounterCfg.set("PFCWD", values);
 
         auto flexCounterOrch = gDirectory.get<FlexCounterOrch*>();
@@ -710,9 +711,58 @@ namespace flexcounter_test
                                               {FLEX_COUNTER_STATUS_FIELD, "enable"},
                                           }));
 
+        ASSERT_TRUE(checkFlexCounterGroup(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP,
+                                          {
+                                              {POLL_INTERVAL_FIELD, "10000"},
+                                              {STATS_MODE_FIELD, STATS_MODE_READ},
+                                              {FLEX_COUNTER_STATUS_FIELD, "enable"}
+                                          }));
+
         sai_object_id_t pool_oid;
         pool_oid = (*BufferOrch::m_buffer_type_maps[APP_BUFFER_POOL_TABLE_NAME])["ingress_lossless_pool"].m_saiObjectId;
         ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid, BUFFER_POOL_COUNTER_ID_LIST));
+        const std::vector<FieldValueTuple> occupancyStats = {
+            {BUFFER_POOL_COUNTER_ID_LIST, "SAI_BUFFER_POOL_STAT_CURR_OCCUPANCY_BYTES"},
+            {STATS_MODE_FIELD, STATS_MODE_READ}
+        };
+        const auto checkOccupancyStats = [&](sai_object_id_t oid) {
+            std::vector<FieldValueTuple> fields;
+            const auto key = BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP ":" + sai_serialize_object_id(oid);
+            ASSERT_TRUE(mockFlexCounterTable->get(key, fields));
+            EXPECT_EQ((std::set<FieldValueTuple>(fields.begin(), fields.end())),
+                      (std::set<FieldValueTuple>(occupancyStats.begin(), occupancyStats.end())));
+        };
+        checkOccupancyStats(pool_oid);
+
+        Consumer *flexConsumer = dynamic_cast<Consumer *>(flexCounterOrch->getExecutor(CFG_FLEX_COUNTER_TABLE_NAME));
+        ASSERT_NE(flexConsumer, nullptr);
+        std::deque<KeyOpFieldsValuesTuple> occupancyUpdates = {
+            {"BUFFER_POOL_OCCUPANCY", "DEL", {}}
+        };
+        flexConsumer->addToSync(occupancyUpdates);
+        static_cast<Orch *>(flexCounterOrch)->doTask();
+        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid));
+        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid, BUFFER_POOL_COUNTER_ID_LIST));
+
+        occupancyUpdates = {{"BUFFER_POOL_OCCUPANCY", "SET", values}};
+        flexConsumer->addToSync(occupancyUpdates);
+        static_cast<Orch *>(flexCounterOrch)->doTask();
+        checkOccupancyStats(pool_oid);
+
+        Consumer *poolConsumer = dynamic_cast<Consumer *>(gBufferOrch->getExecutor(APP_BUFFER_POOL_TABLE_NAME));
+        ASSERT_NE(poolConsumer, nullptr);
+        std::deque<KeyOpFieldsValuesTuple> latePool = {
+            {"late_pool", "SET", {{"type", "egress"}, {"mode", "dynamic"}, {"size", "200000"}}}
+        };
+        poolConsumer->addToSync(latePool);
+        static_cast<Orch *>(gBufferOrch)->doTask();
+        auto lateOid = gBufferOrch->getBufferPoolNameOidMap().at("late_pool").m_saiObjectId;
+        checkOccupancyStats(lateOid);
+        latePool = {{"late_pool", "DEL", {}}};
+        poolConsumer->addToSync(latePool);
+        static_cast<Orch *>(gBufferOrch)->doTask();
+        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, lateOid));
+
         Port firstPort;
         gPortsOrch->getPort(firstPortName, firstPort);
         auto pgOid = firstPort.m_priority_group_ids[3];
@@ -1040,6 +1090,7 @@ namespace flexcounter_test
         entries.clear();
         static_cast<Orch *>(gBufferOrch)->doTask();
         ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid));
+        ASSERT_TRUE(checkFlexCounter(BUFFER_POOL_OCCUPANCY_STAT_COUNTER_FLEX_COUNTER_GROUP, pool_oid));
 
         // Warm/fast-boot case - no FC processing done before APPLY_VIEW
         std::vector<std::string> ts;
