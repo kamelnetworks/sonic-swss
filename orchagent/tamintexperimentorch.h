@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <vector>
 
 #include <sai.h>
 
@@ -12,10 +13,19 @@ public:
     TamIntExperimentOrch(swss::DBConnector *configDb, swss::DBConnector *stateDb);
 
 private:
-    struct Result
+    struct CleanupStep
     {
         const char *stage;
         sai_status_t status;
+    };
+
+    struct Result
+    {
+        Result(const char *stage, sai_status_t status) : stage(stage), status(status) {}
+
+        const char *stage;
+        sai_status_t status;
+        std::vector<CleanupStep> cleanupSteps;
     };
 
     enum class RoleAction { None, Insert, Delete, Invalid };
@@ -40,7 +50,7 @@ private:
         Result apply(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                      int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
                      sai_object_id_t bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup);
-        Result remove();
+        Result remove(const std::string &key);
 
         sai_object_id_t report = SAI_NULL_OBJECT_ID;
         sai_object_id_t sampler = SAI_NULL_OBJECT_ID;

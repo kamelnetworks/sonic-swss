@@ -142,7 +142,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
     auto result = create(key, reportType, deviceId, protocol, matchProtocol, extension,
                          role, tableRoleAction, sampleRate, order);
     if (result.status != SAI_STATUS_SUCCESS)
-        cleanup = remove();
+        cleanup = remove(key);
     return result;
 }
 
@@ -273,58 +273,59 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
     return {"create_acl_entry", status};
 }
 
-TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove()
+TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove(const std::string &key)
 {
+    Result result{"remove_graph", SAI_STATUS_SUCCESS};
+    const auto record = [&](const char *stage, sai_status_t status) {
+        result.cleanupSteps.push_back({stage, status});
+        SWSS_LOG_NOTICE("TAM INT experiment %s: %s returned %s (%d)", key.c_str(), stage,
+                        sai_serialize_status(status).c_str(), status);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            result.stage = stage;
+            result.status = status;
+        }
+        return status == SAI_STATUS_SUCCESS;
+    };
+
     if (bound)
     {
         sai_attribute_t ingress{};
-        auto status = getIngressAcl(ingress);
-        if (status != SAI_STATUS_SUCCESS)
-            return {"read_ingress_acl", status};
+        if (!record("read_ingress_acl", getIngressAcl(ingress)))
+            return result;
         if (ingress.value.oid == table)
         {
             ingress.value.oid = originalIngress;
-            status = setIngressAcl(ingress);
-            if (status != SAI_STATUS_SUCCESS)
-                return {"unbind_ingress_acl", status};
+            if (!record("unbind_ingress_acl", setIngressAcl(ingress)))
+                return result;
         }
         bound = false;
     }
 
-    auto removeObject = [](sai_object_id_t &oid, sai_status_t (*removeFn)(sai_object_id_t)) -> sai_status_t
-    {
+    const auto removeObject = [&](const char *stage, sai_object_id_t &oid,
+                                  sai_status_t (*removeFn)(sai_object_id_t)) {
         if (oid == SAI_NULL_OBJECT_ID)
-            return SAI_STATUS_SUCCESS;
-        auto status = removeFn(oid);
-        if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_NOT_FOUND)
-        {
-            oid = SAI_NULL_OBJECT_ID;
-            return SAI_STATUS_SUCCESS;
-        }
-        return status;
+            return true;
+        if (!record(stage, removeFn(oid)))
+            return false;
+        oid = SAI_NULL_OBJECT_ID;
+        return true;
     };
 
-    auto status = removeObject(entry, sai_acl_api->remove_acl_entry);
-    if (status != SAI_STATUS_SUCCESS)
-        return {"remove_acl_entry", status};
-    status = removeObject(table, sai_acl_api->remove_acl_table);
-    if (status != SAI_STATUS_SUCCESS)
-        return {"remove_acl_table", status};
-    status = removeObject(tamInt, sai_tam_api->remove_tam_int);
-    if (status != SAI_STATUS_SUCCESS)
-        return {"remove_tam_int", status};
-    if (sampler != SAI_NULL_OBJECT_ID)
-    {
-        status = removeObject(sampler, sai_samplepacket_api->remove_samplepacket);
-        if (status != SAI_STATUS_SUCCESS)
-            return {"remove_samplepacket", status};
-    }
-    status = removeObject(report, sai_tam_api->remove_tam_report);
-    if (status != SAI_STATUS_SUCCESS)
-        return {"remove_tam_report", status};
+    if (!removeObject("remove_acl_entry", entry, sai_acl_api->remove_acl_entry))
+        return result;
+    if (!removeObject("remove_acl_table", table, sai_acl_api->remove_acl_table))
+        return result;
+    if (!removeObject("remove_tam_int", tamInt, sai_tam_api->remove_tam_int))
+        return result;
+    if (sampler != SAI_NULL_OBJECT_ID &&
+        !removeObject("remove_samplepacket", sampler, sai_samplepacket_api->remove_samplepacket))
+        return result;
+    if (!removeObject("remove_tam_report", report, sai_tam_api->remove_tam_report))
+        return result;
 
     port = SAI_NULL_OBJECT_ID;
-    return {"remove_graph", SAI_STATUS_SUCCESS};
+    return result;
 }
 
 void TamIntExperimentOrch::publish(const std::string &key, const char *state,
@@ -333,6 +334,15 @@ void TamIntExperimentOrch::publish(const std::string &key, const char *state,
 {
     const auto status = sai_serialize_status(result.status);
     const auto cleanupStatus = sai_serialize_status(cleanup.status);
+    const auto &cleanupSteps = result.cleanupSteps.empty() ? cleanup.cleanupSteps : result.cleanupSteps;
+    std::string cleanupTrace;
+    for (const auto &step : cleanupSteps)
+    {
+        if (!cleanupTrace.empty())
+            cleanupTrace += ',';
+        cleanupTrace += std::string(step.stage) + '=' + sai_serialize_status(step.status) +
+                        '(' + std::to_string(step.status) + ')';
+    }
     const bool ownsGraph = key == m_owner;
     std::vector<swss::FieldValueTuple> fields = {
         {"state", state},
@@ -340,6 +350,7 @@ void TamIntExperimentOrch::publish(const std::string &key, const char *state,
         {"sai_status", status},
         {"cleanup_stage", cleanup.stage},
         {"cleanup_sai_status", cleanupStatus},
+        {"cleanup_trace", cleanupTrace},
         {"bind_port_oid", sai_serialize_object_id(ownsGraph ? m_graph.port : SAI_NULL_OBJECT_ID)},
         {"samplepacket_oid", sai_serialize_object_id(ownsGraph ? m_graph.sampler : SAI_NULL_OBJECT_ID)},
         {"report_oid", sai_serialize_object_id(ownsGraph ? m_graph.report : SAI_NULL_OBJECT_ID)},
@@ -369,7 +380,7 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
         if (op == DEL_COMMAND)
         {
             const bool ownsGraph = key == m_owner;
-            auto result = ownsGraph ? m_graph.remove() : Result{"remove_graph", SAI_STATUS_SUCCESS};
+            auto result = ownsGraph ? m_graph.remove(key) : Result{"remove_graph", SAI_STATUS_SUCCESS};
             if (ownsGraph && result.status == SAI_STATUS_SUCCESS)
                 m_owner.clear();
             publish(key, result.status == SAI_STATUS_SUCCESS ? "deleted" : "cleanup_failed", result);

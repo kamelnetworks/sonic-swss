@@ -110,6 +110,7 @@ protected:
     Fixture::Graph graph;
     std::vector<std::string> calls;
     std::string failAt;
+    sai_status_t failureStatus = SAI_STATUS_FAILURE;
     sai_object_id_t boundAcl = SAI_NULL_OBJECT_ID;
     bool usePort = true;
     bool useExtension = true;
@@ -119,7 +120,7 @@ protected:
     static sai_status_t invoke(const char *name)
     {
         active->calls.emplace_back(name);
-        return active->failAt == name ? SAI_STATUS_FAILURE : SAI_STATUS_SUCCESS;
+        return active->failAt == name ? active->failureStatus : SAI_STATUS_SUCCESS;
     }
 
     static sai_status_t createObject(const char *name, sai_object_id_t *oid, sai_object_id_t value)
@@ -324,7 +325,7 @@ TEST_F(TamIntGraphTest, PortSamplerCreateAndDeleteOrder)
         EXPECT_EQ(boundAcl, tableId);
 
         calls.clear();
-        EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+        EXPECT_EQ(graph.remove("test").status, SAI_STATUS_SUCCESS);
         EXPECT_EQ(calls, removeCalls);
         EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
         expectEmpty();
@@ -387,7 +388,7 @@ TEST_F(TamIntGraphTest, CleanupCanRetryEveryFailureStageInBothOrders)
             ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
             failAt = removeCalls[stage];
             calls.clear();
-            const auto result = graph.remove();
+            const auto result = graph.remove("test");
             EXPECT_STREQ(result.stage, failAt.c_str());
             EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
             const auto end = removeCalls.begin() + static_cast<std::ptrdiff_t>(stage + 1);
@@ -395,13 +396,49 @@ TEST_F(TamIntGraphTest, CleanupCanRetryEveryFailureStageInBothOrders)
 
             failAt.clear();
             calls.clear();
-            ASSERT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+            ASSERT_EQ(graph.remove("test").status, SAI_STATUS_SUCCESS);
             const auto retryStage = stage <= 1 ? 0 : stage;
             EXPECT_EQ(calls, (std::vector<std::string>(
                 removeCalls.begin() + static_cast<std::ptrdiff_t>(retryStage), removeCalls.end())));
             EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
             expectEmpty();
         }
+    }
+}
+
+TEST_F(TamIntGraphTest, ItemNotFoundStopsCleanupAndReportsRawStatuses)
+{
+    for (const auto variant : {Fixture::BindOrder::BeforeEntry, Fixture::BindOrder::AfterEntry})
+    {
+        order = variant;
+        Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+        ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+        failAt = "remove_acl_entry";
+        failureStatus = SAI_STATUS_ITEM_NOT_FOUND;
+        calls.clear();
+
+        const auto result = graph.remove("test");
+        EXPECT_STREQ(result.stage, "remove_acl_entry");
+        EXPECT_EQ(result.status, SAI_STATUS_ITEM_NOT_FOUND);
+        EXPECT_EQ(calls, (std::vector<std::string>{"read_ingress_acl", "unbind_ingress_acl",
+                                                  "remove_acl_entry"}));
+        ASSERT_EQ(result.cleanupSteps.size(), calls.size());
+        for (size_t step = 0; step < calls.size(); ++step)
+        {
+            EXPECT_EQ(result.cleanupSteps[step].stage, calls[step]);
+            EXPECT_EQ(result.cleanupSteps[step].status,
+                      step == calls.size() - 1 ? SAI_STATUS_ITEM_NOT_FOUND : SAI_STATUS_SUCCESS);
+        }
+        EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(graph.entry, entryId);
+        EXPECT_EQ(graph.table, tableId);
+        EXPECT_EQ(graph.tamInt, intId);
+        EXPECT_EQ(graph.sampler, sampleId);
+        EXPECT_EQ(graph.report, reportId);
+
+        failAt.clear();
+        ASSERT_EQ(graph.remove("test").status, SAI_STATUS_SUCCESS);
+        expectEmpty();
     }
 }
 
@@ -431,7 +468,7 @@ TEST_F(TamIntGraphTest, SwitchBindWithoutSamplingOrExtension)
     EXPECT_EQ(graph.sampler, SAI_NULL_OBJECT_ID);
 
     calls.clear();
-    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(graph.remove("test").status, SAI_STATUS_SUCCESS);
     expected = removeCalls;
     expected.erase(expected.begin() + 5);
     EXPECT_EQ(calls, expected);
@@ -449,7 +486,7 @@ TEST_F(TamIntGraphTest, PortBindWithoutSampling)
     EXPECT_EQ(graph.port, ingressPort);
     EXPECT_EQ(graph.sampler, SAI_NULL_OBJECT_ID);
     EXPECT_EQ(boundAcl, tableId);
-    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(graph.remove("test").status, SAI_STATUS_SUCCESS);
     EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
     expectEmpty();
 }
@@ -461,7 +498,7 @@ TEST_F(TamIntGraphTest, SamplerRemainsInCreateListWithoutReportExtension)
     ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
     EXPECT_EQ(calls, createCalls);
     EXPECT_EQ(graph.sampler, sampleId);
-    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+    EXPECT_EQ(graph.remove("test").status, SAI_STATUS_SUCCESS);
     expectEmpty();
 }
 
