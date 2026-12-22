@@ -101,6 +101,15 @@ TamIntExperimentOrch::AclRule TamIntExperimentOrch::makeAclRule(
     return rule;
 }
 
+TamIntExperimentOrch::BindOrder TamIntExperimentOrch::parseBindOrder(const std::string &order)
+{
+    if (order == "before_entry")
+        return BindOrder::BeforeEntry;
+    if (order == "after_entry")
+        return BindOrder::AfterEntry;
+    return BindOrder::Invalid;
+}
+
 bool TamIntExperimentOrch::parseSampleRate(const std::string &text, uint32_t &rate)
 {
     return parseNumber(text, std::numeric_limits<int32_t>::max(), rate);
@@ -127,11 +136,11 @@ sai_status_t TamIntExperimentOrch::Graph::setIngressAcl(const sai_attribute_t &a
 TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
         const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
         int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-        sai_object_id_t bindPort, uint32_t sampleRate, Result &cleanup)
+        sai_object_id_t bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup)
 {
     port = bindPort;
     auto result = create(key, reportType, deviceId, protocol, matchProtocol, extension,
-                         role, tableRoleAction, sampleRate);
+                         role, tableRoleAction, sampleRate, order);
     if (result.status != SAI_STATUS_SUCCESS)
         cleanup = remove();
     return result;
@@ -140,7 +149,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
 TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
         const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
         int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-        uint32_t sampleRate)
+        uint32_t sampleRate, BindOrder order)
 {
     sai_attribute_t ingress{};
     auto status = getIngressAcl(ingress);
@@ -234,6 +243,20 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
         return {"create_acl_table", status};
     }
 
+    const auto bind = [&] {
+        ingress.value.oid = table;
+        const auto bindStatus = setIngressAcl(ingress);
+        bound = bindStatus == SAI_STATUS_SUCCESS;
+        return Result{"bind_ingress_acl", bindStatus};
+    };
+
+    if (order == BindOrder::BeforeEntry)
+    {
+        const auto result = bind();
+        if (result.status != SAI_STATUS_SUCCESS)
+            return result;
+    }
+
     rule.entryAttrs[0].value.oid = table;
     SWSS_LOG_NOTICE("TAM INT experiment %s: entering create_acl_entry", key.c_str());
     status = sai_acl_api->create_acl_entry(&entry, gSwitchId, rule.entryAttrCount, rule.entryAttrs.data());
@@ -245,10 +268,9 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
         return {"create_acl_entry", status};
     }
 
-    ingress.value.oid = table;
-    status = setIngressAcl(ingress);
-    bound = status == SAI_STATUS_SUCCESS;
-    return {"bind_ingress_acl", status};
+    if (order == BindOrder::AfterEntry)
+        return bind();
+    return {"create_acl_entry", status};
 }
 
 TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove()
@@ -364,6 +386,9 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
             const auto matchField = findField("match_protocol");
             const auto portField = findField("bind_port");
             const auto sampleField = findField("sample_rate");
+            const auto orderField = findField("bind_order");
+            const auto bindOrder = orderField == fields.end() ? "before_entry" : fvValue(*orderField);
+            const auto order = parseBindOrder(bindOrder);
             uint32_t sampleRate = 0;
             const bool validSampleRate = sampleField == fields.end() ||
                 parseSampleRate(fvValue(*sampleField), sampleRate);
@@ -376,6 +401,7 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                 {"match_protocol", matchField == fields.end() ? "none" : fvValue(*matchField)},
                 {"bind_port", portField == fields.end() ? "none" : fvValue(*portField)},
                 {"sample_rate", sampleField == fields.end() ? "0" : fvValue(*sampleField)},
+                {"bind_order", bindOrder},
             };
 
             if (!m_owner.empty())
@@ -422,7 +448,8 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                 }
 
                 if (key.empty() || !validDeviceId || !validProtocol || reportType < 0 ||
-                    !validMatchProtocol || !validTableRoleAction || !validSampleRate || role == RoleAction::Invalid ||
+                    !validMatchProtocol || !validTableRoleAction || !validSampleRate ||
+                    role == RoleAction::Invalid || order == BindOrder::Invalid ||
                     (extension != "true" && extension != "false"))
                 {
                     publish(key, "failed", {"validate_config", SAI_STATUS_INVALID_PARAMETER}, configStatus);
@@ -444,7 +471,7 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                     auto result = m_graph.apply(key, reportType, deviceId, static_cast<uint8_t>(protocol),
                             matchField == fields.end() ? noProtocolMatch : static_cast<int32_t>(matchProtocol),
                             extension == "true", role, tableRoleAction == "true",
-                            portField == fields.end() ? SAI_NULL_OBJECT_ID : bindPort.m_port_id, sampleRate, cleanup);
+                            portField == fields.end() ? SAI_NULL_OBJECT_ID : bindPort.m_port_id, sampleRate, order, cleanup);
                     if (result.status == SAI_STATUS_SUCCESS)
                         publish(key, "active", result, configStatus);
                     else
@@ -456,6 +483,11 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                     }
                 }
             }
+        }
+
+        else if (op == SET_COMMAND && key == m_owner)
+        {
+            SWSS_LOG_NOTICE("TAM INT experiment %s: delete the fixture before changing fields", key.c_str());
         }
 
         pending.erase(it);

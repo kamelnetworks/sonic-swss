@@ -114,6 +114,7 @@ protected:
     bool usePort = true;
     bool useExtension = true;
     uint32_t rate = 1;
+    Fixture::BindOrder order = Fixture::BindOrder::BeforeEntry;
 
     static sai_status_t invoke(const char *name)
     {
@@ -226,6 +227,8 @@ protected:
             const auto match = find(count, attrs, SAI_ACL_ENTRY_ATTR_FIELD_IP_PROTOCOL);
             EXPECT_TRUE(table && table->value.oid == tableId);
             EXPECT_TRUE(match && match->value.aclfield.data.u8 == 17);
+            EXPECT_EQ(active->boundAcl,
+                      active->order == Fixture::BindOrder::BeforeEntry ? tableId : SAI_NULL_OBJECT_ID);
             return createObject("create_acl_entry", oid, entryId);
         };
         acl.remove_acl_entry = [](sai_object_id_t oid) {
@@ -264,7 +267,7 @@ protected:
     {
         return graph.apply("test", SAI_TAM_REPORT_TYPE_VENDOR_EXTN, 34, 253, 17, useExtension,
                            Fixture::RoleAction::Insert, false, usePort ? ingressPort : SAI_NULL_OBJECT_ID,
-                           rate, cleanup);
+                           rate, order, cleanup);
     }
 
     void expectEmpty() const
@@ -288,7 +291,7 @@ constexpr sai_object_id_t TamIntGraphTest::ingressPort;
 
 const std::vector<std::string> createCalls = {
     "read_ingress_acl", "create_tam_report", "create_samplepacket", "create_tam_int",
-    "create_acl_table", "create_acl_entry", "bind_ingress_acl",
+    "create_acl_table", "bind_ingress_acl", "create_acl_entry",
 };
 
 const std::vector<std::string> removeCalls = {
@@ -296,75 +299,109 @@ const std::vector<std::string> removeCalls = {
     "remove_tam_int", "remove_samplepacket", "remove_tam_report",
 };
 
-TEST_F(TamIntGraphTest, PortSamplerCreateAndDeleteOrder)
+std::vector<std::string> createCallsFor(TamIntExperimentOrch::BindOrder order)
 {
-    Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
-    ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
-    EXPECT_EQ(calls, createCalls);
-    EXPECT_EQ(graph.port, ingressPort);
-    EXPECT_EQ(graph.sampler, sampleId);
-    EXPECT_EQ(boundAcl, tableId);
-
-    calls.clear();
-    EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
-    EXPECT_EQ(calls, removeCalls);
-    EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
-    expectEmpty();
+    auto calls = createCalls;
+    if (order == TamIntExperimentOrch::BindOrder::AfterEntry)
+        std::iter_swap(calls.end() - 2, calls.end() - 1);
+    return calls;
 }
 
-TEST_F(TamIntGraphTest, CreateFailureRollsBackAtEveryStage)
+TEST_F(TamIntGraphTest, PortSamplerCreateAndDeleteOrder)
 {
-    const std::vector<std::vector<std::string>> rollback = {
-        {}, {}, {"remove_tam_report"}, {"remove_samplepacket", "remove_tam_report"},
-        {"remove_tam_int", "remove_samplepacket", "remove_tam_report"},
-        {"remove_acl_table", "remove_tam_int", "remove_samplepacket", "remove_tam_report"},
-        {"remove_acl_entry", "remove_acl_table", "remove_tam_int", "remove_samplepacket", "remove_tam_report"},
-    };
-    ASSERT_EQ(rollback.size(), createCalls.size());
-    for (size_t stage = 0; stage < createCalls.size(); ++stage)
+    for (const auto variant : {Fixture::BindOrder::BeforeEntry, Fixture::BindOrder::AfterEntry})
     {
-        SCOPED_TRACE(createCalls[stage]);
-        Fixture::Result cleanup{"none", SAI_STATUS_FAILURE};
-        failAt = createCalls[stage];
+        order = variant;
         calls.clear();
-
+        Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
         const auto result = apply(cleanup);
-        EXPECT_STREQ(result.stage, failAt.c_str());
-        EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
-        EXPECT_EQ(cleanup.status, SAI_STATUS_SUCCESS);
-
-        std::vector<std::string> expected(createCalls.begin(), createCalls.begin() +
-                                          static_cast<std::ptrdiff_t>(stage + 1));
-        expected.insert(expected.end(), rollback[stage].begin(), rollback[stage].end());
+        ASSERT_EQ(result.status, SAI_STATUS_SUCCESS);
+        const auto expected = createCallsFor(order);
+        EXPECT_STREQ(result.stage, expected.back().c_str());
         EXPECT_EQ(calls, expected);
+        EXPECT_EQ(graph.port, ingressPort);
+        EXPECT_EQ(graph.sampler, sampleId);
+        EXPECT_EQ(boundAcl, tableId);
+
+        calls.clear();
+        EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+        EXPECT_EQ(calls, removeCalls);
         EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
         expectEmpty();
     }
 }
 
-TEST_F(TamIntGraphTest, CleanupCanRetryEveryFailureStage)
+TEST_F(TamIntGraphTest, CreateFailureRollsBackAtEveryStageInBothOrders)
 {
-    for (size_t stage = 0; stage < removeCalls.size(); ++stage)
+    const std::vector<std::string> tableRollback = {
+        "remove_acl_table", "remove_tam_int", "remove_samplepacket", "remove_tam_report",
+    };
+    for (const auto variant : {Fixture::BindOrder::BeforeEntry, Fixture::BindOrder::AfterEntry})
     {
-        SCOPED_TRACE(removeCalls[stage]);
-        Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
-        ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
-        failAt = removeCalls[stage];
-        calls.clear();
-        const auto result = graph.remove();
-        EXPECT_STREQ(result.stage, failAt.c_str());
-        EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
-        const auto end = removeCalls.begin() + static_cast<std::ptrdiff_t>(stage + 1);
-        EXPECT_EQ(calls, (std::vector<std::string>(removeCalls.begin(), end)));
+        order = variant;
+        auto create = createCallsFor(order);
+        std::vector<std::vector<std::string>> rollback = {
+            {}, {}, {"remove_tam_report"}, {"remove_samplepacket", "remove_tam_report"},
+            {"remove_tam_int", "remove_samplepacket", "remove_tam_report"},
+            tableRollback, tableRollback,
+        };
+        if (order == Fixture::BindOrder::BeforeEntry)
+        {
+            rollback.back().insert(rollback.back().begin(), {"read_ingress_acl", "unbind_ingress_acl"});
+        }
+        else
+        {
+            rollback.back().insert(rollback.back().begin(), "remove_acl_entry");
+        }
+        ASSERT_EQ(rollback.size(), create.size());
+        for (size_t stage = 0; stage < create.size(); ++stage)
+        {
+            SCOPED_TRACE(create[stage]);
+            Fixture::Result cleanup{"none", SAI_STATUS_FAILURE};
+            failAt = create[stage];
+            calls.clear();
 
-        failAt.clear();
-        calls.clear();
-        ASSERT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
-        const auto retryStage = stage <= 1 ? 0 : stage;
-        EXPECT_EQ(calls, (std::vector<std::string>(
-            removeCalls.begin() + static_cast<std::ptrdiff_t>(retryStage), removeCalls.end())));
-        EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
-        expectEmpty();
+            const auto result = apply(cleanup);
+            EXPECT_STREQ(result.stage, failAt.c_str());
+            EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
+            EXPECT_EQ(cleanup.status, SAI_STATUS_SUCCESS);
+            std::vector<std::string> expected(create.begin(), create.begin() +
+                                               static_cast<std::ptrdiff_t>(stage + 1));
+            expected.insert(expected.end(), rollback[stage].begin(), rollback[stage].end());
+            EXPECT_EQ(calls, expected);
+            EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+            expectEmpty();
+        }
+    }
+}
+
+TEST_F(TamIntGraphTest, CleanupCanRetryEveryFailureStageInBothOrders)
+{
+    for (const auto variant : {Fixture::BindOrder::BeforeEntry, Fixture::BindOrder::AfterEntry})
+    {
+        order = variant;
+        for (size_t stage = 0; stage < removeCalls.size(); ++stage)
+        {
+            SCOPED_TRACE(removeCalls[stage]);
+            Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+            ASSERT_EQ(apply(cleanup).status, SAI_STATUS_SUCCESS);
+            failAt = removeCalls[stage];
+            calls.clear();
+            const auto result = graph.remove();
+            EXPECT_STREQ(result.stage, failAt.c_str());
+            EXPECT_EQ(result.status, SAI_STATUS_FAILURE);
+            const auto end = removeCalls.begin() + static_cast<std::ptrdiff_t>(stage + 1);
+            EXPECT_EQ(calls, (std::vector<std::string>(removeCalls.begin(), end)));
+
+            failAt.clear();
+            calls.clear();
+            ASSERT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
+            const auto retryStage = stage <= 1 ? 0 : stage;
+            EXPECT_EQ(calls, (std::vector<std::string>(
+                removeCalls.begin() + static_cast<std::ptrdiff_t>(retryStage), removeCalls.end())));
+            EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+            expectEmpty();
+        }
     }
 }
 
@@ -426,6 +463,15 @@ TEST_F(TamIntGraphTest, SamplerRemainsInCreateListWithoutReportExtension)
     EXPECT_EQ(graph.sampler, sampleId);
     EXPECT_EQ(graph.remove().status, SAI_STATUS_SUCCESS);
     expectEmpty();
+}
+
+TEST(TamIntExperimentOrchTest, BindOrderField)
+{
+    using Fixture = TamIntExperimentOrch;
+    EXPECT_EQ(Fixture::parseBindOrder("before_entry"), Fixture::BindOrder::BeforeEntry);
+    EXPECT_EQ(Fixture::parseBindOrder("after_entry"), Fixture::BindOrder::AfterEntry);
+    EXPECT_EQ(Fixture::parseBindOrder(""), Fixture::BindOrder::Invalid);
+    EXPECT_EQ(Fixture::parseBindOrder("other"), Fixture::BindOrder::Invalid);
 }
 
 TEST(TamIntExperimentOrchTest, SampleRateRange)

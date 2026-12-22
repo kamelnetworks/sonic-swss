@@ -19,6 +19,7 @@ private:
     };
 
     enum class RoleAction { None, Insert, Delete, Invalid };
+    enum class BindOrder { BeforeEntry, AfterEntry, Invalid };
 
     struct AclRule
     {
@@ -31,13 +32,14 @@ private:
     static RoleAction parseRoleAction(const std::string &role);
     static AclRule makeAclRule(sai_object_id_t tamInt, int32_t matchProtocol, RoleAction role, bool tableRoleAction);
 
+    static BindOrder parseBindOrder(const std::string &order);
     static bool parseSampleRate(const std::string &text, uint32_t &rate);
 
     struct Graph
     {
         Result apply(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                      int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-                     sai_object_id_t bindPort, uint32_t sampleRate, Result &cleanup);
+                     sai_object_id_t bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup);
         Result remove();
 
         sai_object_id_t report = SAI_NULL_OBJECT_ID;
@@ -50,7 +52,7 @@ private:
     private:
         Result create(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                       int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-                      uint32_t sampleRate);
+                      uint32_t sampleRate, BindOrder order);
         sai_status_t getIngressAcl(sai_attribute_t &attr) const;
         sai_status_t setIngressAcl(const sai_attribute_t &attr) const;
 
