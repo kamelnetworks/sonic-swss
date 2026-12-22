@@ -7,6 +7,8 @@
 
 #include "orch.h"
 
+namespace swss { class Port; }
+
 class TamIntExperimentOrch final : public Orch
 {
 public:
@@ -49,8 +51,8 @@ private:
     {
         Result apply(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                      int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-                     sai_object_id_t bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup);
-        Result remove(const std::string &key);
+                     const swss::Port *bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup);
+        Result remove(const std::string &key, const swss::Port *currentPort);
 
         sai_object_id_t report = SAI_NULL_OBJECT_ID;
         sai_object_id_t sampler = SAI_NULL_OBJECT_ID;
@@ -63,7 +65,7 @@ private:
         Result create(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                       int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
                       uint32_t sampleRate, BindOrder order);
-        sai_status_t getIngressAcl(sai_attribute_t &attr) const;
+        sai_status_t getSwitchIngressAcl(sai_attribute_t &attr) const;
         sai_status_t setIngressAcl(const sai_attribute_t &attr) const;
 
         sai_object_id_t originalIngress = SAI_NULL_OBJECT_ID;

@@ -26,6 +26,12 @@ constexpr char configTable[] = "TAM_INT_EXPERIMENT";
 constexpr char statusTable[] = "TAM_INT_EXPERIMENT_STATUS";
 constexpr int32_t noProtocolMatch = -1;
 
+bool hasIngressAcl(const Port &port)
+{
+    return port.m_ingress_acl_table_group_id != SAI_NULL_OBJECT_ID ||
+           !port.m_ingress_acl_tables_uset.empty();
+}
+
 bool parseNumber(const std::string &text, uint32_t max, uint32_t &value)
 {
     if (text.empty())
@@ -115,15 +121,10 @@ bool TamIntExperimentOrch::parseSampleRate(const std::string &text, uint32_t &ra
     return parseNumber(text, std::numeric_limits<int32_t>::max(), rate);
 }
 
-sai_status_t TamIntExperimentOrch::Graph::getIngressAcl(sai_attribute_t &attr) const
+sai_status_t TamIntExperimentOrch::Graph::getSwitchIngressAcl(sai_attribute_t &attr) const
 {
-    if (port == SAI_NULL_OBJECT_ID)
-    {
-        attr.id = SAI_SWITCH_ATTR_INGRESS_ACL;
-        return sai_switch_api->get_switch_attribute(gSwitchId, 1, &attr);
-    }
-    attr.id = SAI_PORT_ATTR_INGRESS_ACL;
-    return sai_port_api->get_port_attribute(port, 1, &attr);
+    attr.id = SAI_SWITCH_ATTR_INGRESS_ACL;
+    return sai_switch_api->get_switch_attribute(gSwitchId, 1, &attr);
 }
 
 sai_status_t TamIntExperimentOrch::Graph::setIngressAcl(const sai_attribute_t &attr) const
@@ -136,13 +137,16 @@ sai_status_t TamIntExperimentOrch::Graph::setIngressAcl(const sai_attribute_t &a
 TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
         const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
         int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-        sai_object_id_t bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup)
+        const Port *bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup)
 {
-    port = bindPort;
+    if (bindPort && hasIngressAcl(*bindPort))
+        return {"port_ingress_acl_busy", SAI_STATUS_OBJECT_IN_USE};
+
+    port = bindPort ? bindPort->m_port_id : SAI_NULL_OBJECT_ID;
     auto result = create(key, reportType, deviceId, protocol, matchProtocol, extension,
                          role, tableRoleAction, sampleRate, order);
     if (result.status != SAI_STATUS_SUCCESS)
-        cleanup = remove(key);
+        cleanup = remove(key, bindPort);
     return result;
 }
 
@@ -152,17 +156,24 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
         uint32_t sampleRate, BindOrder order)
 {
     sai_attribute_t ingress{};
-    auto status = getIngressAcl(ingress);
-    if (status != SAI_STATUS_SUCCESS)
-        return {"read_ingress_acl", status};
-    if (ingress.value.oid != SAI_NULL_OBJECT_ID)
-        return {"ingress_acl_busy", SAI_STATUS_OBJECT_IN_USE};
-    originalIngress = ingress.value.oid;
+    if (port == SAI_NULL_OBJECT_ID)
+    {
+        const auto status = getSwitchIngressAcl(ingress);
+        if (status != SAI_STATUS_SUCCESS)
+            return {"read_ingress_acl", status};
+        if (ingress.value.oid != SAI_NULL_OBJECT_ID)
+            return {"ingress_acl_busy", SAI_STATUS_OBJECT_IN_USE};
+        originalIngress = ingress.value.oid;
+    }
+    else
+    {
+        ingress.id = SAI_PORT_ATTR_INGRESS_ACL;
+    }
 
     sai_attribute_t reportAttr{};
     reportAttr.id = SAI_TAM_REPORT_ATTR_TYPE;
     reportAttr.value.s32 = reportType;
-    status = sai_tam_api->create_tam_report(&report, gSwitchId, 1, &reportAttr);
+    auto status = sai_tam_api->create_tam_report(&report, gSwitchId, 1, &reportAttr);
     if (status != SAI_STATUS_SUCCESS)
     {
         report = SAI_NULL_OBJECT_ID;
@@ -273,7 +284,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
     return {"create_acl_entry", status};
 }
 
-TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove(const std::string &key)
+TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove(const std::string &key, const Port *currentPort)
 {
     Result result{"remove_graph", SAI_STATUS_SUCCESS};
     const auto record = [&](const char *stage, sai_status_t status) {
@@ -291,13 +302,35 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::remove(const std::stri
     if (bound)
     {
         sai_attribute_t ingress{};
-        if (!record("read_ingress_acl", getIngressAcl(ingress)))
-            return result;
-        if (ingress.value.oid == table)
+        if (port != SAI_NULL_OBJECT_ID)
         {
-            ingress.value.oid = originalIngress;
+            // A successful port bind required an empty PortsOrch binding.
+            // Recheck the live PortsOrch state before clearing our binding.
+            if (!currentPort || currentPort->m_port_id != port)
+            {
+                record("resolve_bound_port", SAI_STATUS_ITEM_NOT_FOUND);
+                return result;
+            }
+            if (hasIngressAcl(*currentPort))
+            {
+                record("port_ingress_acl_busy", SAI_STATUS_OBJECT_IN_USE);
+                return result;
+            }
+            ingress.id = SAI_PORT_ATTR_INGRESS_ACL;
+            ingress.value.oid = SAI_NULL_OBJECT_ID;
             if (!record("unbind_ingress_acl", setIngressAcl(ingress)))
                 return result;
+        }
+        else
+        {
+            if (!record("read_ingress_acl", getSwitchIngressAcl(ingress)))
+                return result;
+            if (ingress.value.oid == table)
+            {
+                ingress.value.oid = originalIngress;
+                if (!record("unbind_ingress_acl", setIngressAcl(ingress)))
+                    return result;
+            }
         }
         bound = false;
     }
@@ -380,7 +413,11 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
         if (op == DEL_COMMAND)
         {
             const bool ownsGraph = key == m_owner;
-            auto result = ownsGraph ? m_graph.remove(key) : Result{"remove_graph", SAI_STATUS_SUCCESS};
+            Port currentPort;
+            const bool foundPort = ownsGraph && m_graph.port != SAI_NULL_OBJECT_ID &&
+                                   gPortsOrch->getPort(m_graph.port, currentPort);
+            auto result = ownsGraph ? m_graph.remove(key, foundPort ? &currentPort : nullptr) :
+                                     Result{"remove_graph", SAI_STATUS_SUCCESS};
             if (ownsGraph && result.status == SAI_STATUS_SUCCESS)
                 m_owner.clear();
             publish(key, result.status == SAI_STATUS_SUCCESS ? "deleted" : "cleanup_failed", result);
@@ -482,7 +519,7 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                     auto result = m_graph.apply(key, reportType, deviceId, static_cast<uint8_t>(protocol),
                             matchField == fields.end() ? noProtocolMatch : static_cast<int32_t>(matchProtocol),
                             extension == "true", role, tableRoleAction == "true",
-                            portField == fields.end() ? SAI_NULL_OBJECT_ID : bindPort.m_port_id, sampleRate, order, cleanup);
+                            portField == fields.end() ? nullptr : &bindPort, sampleRate, order, cleanup);
                     if (result.status == SAI_STATUS_SUCCESS)
                         publish(key, "active", result, configStatus);
                     else
