@@ -26,6 +26,11 @@ constexpr char configTable[] = "TAM_INT_EXPERIMENT";
 constexpr char statusTable[] = "TAM_INT_EXPERIMENT_STATUS";
 constexpr int32_t noProtocolMatch = -1;
 
+bool isPhysicalPort(const Port &port)
+{
+    return port.m_type == Port::PHY && port.m_port_id != SAI_NULL_OBJECT_ID;
+}
+
 bool hasIngressAcl(const Port &port)
 {
     return port.m_ingress_acl_table_group_id != SAI_NULL_OBJECT_ID ||
@@ -137,14 +142,38 @@ sai_status_t TamIntExperimentOrch::Graph::setIngressAcl(const sai_attribute_t &a
 TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
         const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
         int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-        const Port *bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup)
+        const Port *bindPort, uint32_t sampleRate, BindOrder order,
+        const std::string *inPorts, const PortLookup &lookupPort, Result &cleanup)
 {
+    std::vector<sai_object_id_t> inPortOids;
+    if (inPorts)
+    {
+        if (bindPort)
+            return {"conflicting_bind_ports", SAI_STATUS_INVALID_PARAMETER};
+
+        size_t start = 0;
+        while (true)
+        {
+            const auto end = inPorts->find(',', start);
+            const auto name = inPorts->substr(start, end - start);
+            Port inputPort;
+            if (name.empty() || !lookupPort(name, inputPort) || !isPhysicalPort(inputPort) ||
+                std::find(inPortOids.begin(), inPortOids.end(), inputPort.m_port_id) != inPortOids.end())
+                return {"resolve_in_ports", SAI_STATUS_INVALID_PARAMETER};
+
+            inPortOids.push_back(inputPort.m_port_id);
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
+        }
+    }
+
     if (bindPort && hasIngressAcl(*bindPort))
         return {"port_ingress_acl_busy", SAI_STATUS_OBJECT_IN_USE};
 
     port = bindPort ? bindPort->m_port_id : SAI_NULL_OBJECT_ID;
     auto result = create(key, reportType, deviceId, protocol, matchProtocol, extension,
-                         role, tableRoleAction, sampleRate, order);
+                         role, tableRoleAction, sampleRate, order, inPortOids);
     if (result.status != SAI_STATUS_SUCCESS)
         cleanup = remove(key, bindPort);
     return result;
@@ -153,7 +182,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::apply(
 TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
         const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
         int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-        uint32_t sampleRate, BindOrder order)
+        uint32_t sampleRate, BindOrder order, std::vector<sai_object_id_t> &inPortOids)
 {
     sai_attribute_t ingress{};
     if (port == SAI_NULL_OBJECT_ID)
@@ -234,7 +263,7 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
     int32_t bindPoint = port == SAI_NULL_OBJECT_ID ?
         SAI_ACL_BIND_POINT_TYPE_SWITCH : SAI_ACL_BIND_POINT_TYPE_PORT;
     auto rule = makeAclRule(tamInt, matchProtocol, role, tableRoleAction);
-    std::array<sai_attribute_t, 4> tableAttrs{};
+    std::array<sai_attribute_t, 5> tableAttrs{};
     tableAttrs[0].id = SAI_ACL_TABLE_ATTR_ACL_STAGE;
     tableAttrs[0].value.s32 = SAI_ACL_STAGE_INGRESS;
     tableAttrs[1].id = SAI_ACL_TABLE_ATTR_ACL_BIND_POINT_TYPE_LIST;
@@ -246,6 +275,17 @@ TamIntExperimentOrch::Result TamIntExperimentOrch::Graph::create(
     {
         tableAttrs[tableAttrCount].id = SAI_ACL_TABLE_ATTR_FIELD_IP_PROTOCOL;
         tableAttrs[tableAttrCount++].value.booldata = true;
+    }
+    if (!inPortOids.empty())
+    {
+        auto &tableField = tableAttrs[tableAttrCount++];
+        tableField.id = SAI_ACL_TABLE_ATTR_FIELD_IN_PORTS;
+        tableField.value.booldata = true;
+
+        auto &entryField = rule.entryAttrs[rule.entryAttrCount++];
+        entryField.id = SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS;
+        entryField.value.aclfield.enable = true;
+        entryField.value.aclfield.data.objlist = {static_cast<uint32_t>(inPortOids.size()), inPortOids.data()};
     }
     status = sai_acl_api->create_acl_table(&table, gSwitchId, tableAttrCount, tableAttrs.data());
     if (status != SAI_STATUS_SUCCESS)
@@ -433,6 +473,8 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
             const auto tableRoleField = findField("table_role_action");
             const auto matchField = findField("match_protocol");
             const auto portField = findField("bind_port");
+            const auto inPortsField = findField("in_ports");
+            const auto inPorts = inPortsField == fields.end() ? std::string{} : fvValue(*inPortsField);
             const auto sampleField = findField("sample_rate");
             const auto orderField = findField("bind_order");
             const auto bindOrder = orderField == fields.end() ? "before_entry" : fvValue(*orderField);
@@ -448,6 +490,7 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                 {"table_role_action", tableRoleAction},
                 {"match_protocol", matchField == fields.end() ? "none" : fvValue(*matchField)},
                 {"bind_port", portField == fields.end() ? "none" : fvValue(*portField)},
+                {"in_ports", inPorts},
                 {"sample_rate", sampleField == fields.end() ? "0" : fvValue(*sampleField)},
                 {"bind_order", bindOrder},
             };
@@ -507,7 +550,7 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                     Port bindPort;
                     if (portField != fields.end() &&
                         (!gPortsOrch->getPort(fvValue(*portField), bindPort) ||
-                         bindPort.m_type != Port::PHY || bindPort.m_port_id == SAI_NULL_OBJECT_ID))
+                         !isPhysicalPort(bindPort)))
                     {
                         publish(key, "failed", {"resolve_bind_port", SAI_STATUS_INVALID_PARAMETER}, configStatus);
                         pending.erase(it);
@@ -519,7 +562,10 @@ void TamIntExperimentOrch::doTask(Consumer &consumer)
                     auto result = m_graph.apply(key, reportType, deviceId, static_cast<uint8_t>(protocol),
                             matchField == fields.end() ? noProtocolMatch : static_cast<int32_t>(matchProtocol),
                             extension == "true", role, tableRoleAction == "true",
-                            portField == fields.end() ? nullptr : &bindPort, sampleRate, order, cleanup);
+                            portField == fields.end() ? nullptr : &bindPort, sampleRate, order,
+                            inPortsField == fields.end() ? nullptr : &inPorts,
+                            [](const std::string &name, Port &port) { return gPortsOrch->getPort(name, port); },
+                            cleanup);
                     if (result.status == SAI_STATUS_SUCCESS)
                         publish(key, "active", result, configStatus);
                     else

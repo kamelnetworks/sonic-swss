@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <vector>
 
 #include <sai.h>
@@ -36,7 +37,7 @@ private:
     struct AclRule
     {
         std::array<int32_t, 2> actions{};
-        std::array<sai_attribute_t, 6> entryAttrs{};
+        std::array<sai_attribute_t, 7> entryAttrs{};
         uint32_t actionCount = 1;
         uint32_t entryAttrCount = 3;
     };
@@ -47,11 +48,14 @@ private:
     static BindOrder parseBindOrder(const std::string &order);
     static bool parseSampleRate(const std::string &text, uint32_t &rate);
 
+    using PortLookup = std::function<bool(const std::string &, swss::Port &)>;
+
     struct Graph
     {
         Result apply(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                      int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-                     const swss::Port *bindPort, uint32_t sampleRate, BindOrder order, Result &cleanup);
+                     const swss::Port *bindPort, uint32_t sampleRate, BindOrder order,
+                     const std::string *inPorts, const PortLookup &lookupPort, Result &cleanup);
         Result remove(const std::string &key, const swss::Port *currentPort);
 
         sai_object_id_t report = SAI_NULL_OBJECT_ID;
@@ -64,7 +68,7 @@ private:
     private:
         Result create(const std::string &key, int32_t reportType, uint32_t deviceId, uint8_t protocol,
                       int32_t matchProtocol, bool extension, RoleAction role, bool tableRoleAction,
-                      uint32_t sampleRate, BindOrder order);
+                      uint32_t sampleRate, BindOrder order, std::vector<sai_object_id_t> &inPortOids);
         sai_status_t getSwitchIngressAcl(sai_attribute_t &attr) const;
         sai_status_t setIngressAcl(const sai_attribute_t &attr) const;
 

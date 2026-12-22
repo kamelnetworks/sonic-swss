@@ -110,6 +110,7 @@ protected:
     sai_samplepacket_api_t *oldSample = sai_samplepacket_api;
     Fixture::Graph graph;
     Port trackedPort;
+    std::vector<sai_object_id_t> expectedInPorts;
     sai_status_t portGetStatus = SAI_STATUS_ATTR_NOT_IMPLEMENTED_0;
     sai_status_t boundPortGetStatus = SAI_STATUS_ATTR_NOT_IMPLEMENTED_0;
     std::vector<std::string> calls;
@@ -232,6 +233,13 @@ protected:
             EXPECT_TRUE(points && points->value.s32list.count == 1 && points->value.s32list.list[0] == expected);
             EXPECT_TRUE(actions && actions->value.s32list.count == 1 &&
                         actions->value.s32list.list[0] == SAI_ACL_ACTION_TYPE_TAM_INT_OBJECT);
+            EXPECT_EQ(count, active->expectedInPorts.empty() ? 4u : 5u);
+            const auto inPorts = find(count, attrs, SAI_ACL_TABLE_ATTR_FIELD_IN_PORTS);
+            EXPECT_EQ(inPorts != nullptr, !active->expectedInPorts.empty());
+            if (inPorts)
+            {
+                EXPECT_TRUE(inPorts->value.booldata);
+            }
             return createObject("create_acl_table", oid, tableId);
         };
         acl.create_acl_entry = [](sai_object_id_t *oid, sai_object_id_t, uint32_t count,
@@ -242,6 +250,20 @@ protected:
             EXPECT_TRUE(match && match->value.aclfield.data.u8 == 17);
             EXPECT_EQ(active->boundAcl,
                       active->order == Fixture::BindOrder::BeforeEntry ? tableId : SAI_NULL_OBJECT_ID);
+            EXPECT_EQ(count, active->expectedInPorts.empty() ? 6u : 7u);
+            const auto inPorts = find(count, attrs, SAI_ACL_ENTRY_ATTR_FIELD_IN_PORTS);
+            EXPECT_EQ(inPorts != nullptr, !active->expectedInPorts.empty());
+            if (inPorts)
+            {
+                EXPECT_TRUE(inPorts->value.aclfield.enable);
+                const auto &list = inPorts->value.aclfield.data.objlist;
+                EXPECT_EQ(list.count, active->expectedInPorts.size());
+                EXPECT_NE(list.list, nullptr);
+                if (list.list && list.count == active->expectedInPorts.size())
+                {
+                    EXPECT_TRUE(std::equal(list.list, list.list + list.count, active->expectedInPorts.begin()));
+                }
+            }
             return createObject("create_acl_entry", oid, entryId);
         };
         acl.remove_acl_entry = [](sai_object_id_t oid) {
@@ -276,11 +298,31 @@ protected:
         active = nullptr;
     }
 
-    Fixture::Result apply(Fixture::Result &cleanup)
+    Fixture::Result apply(Fixture::Result &cleanup, const std::string *inPorts = nullptr)
     {
         return graph.apply("test", SAI_TAM_REPORT_TYPE_VENDOR_EXTN, 34, 253, 17, useExtension,
                            Fixture::RoleAction::Insert, false, usePort ? &trackedPort : nullptr,
-                           rate, order, cleanup);
+                           rate, order, inPorts, [](const std::string &name, Port &port) {
+                               if (name == "Ethernet11")
+                               {
+                                   port.m_type = Port::PHY;
+                                   port.m_port_id = ingressPort;
+                                   return true;
+                               }
+                               if (name == "Ethernet112")
+                               {
+                                   port.m_type = Port::PHY;
+                                   port.m_port_id = 107;
+                                   return true;
+                               }
+                               if (name == "PortChannel1")
+                               {
+                                   port.m_type = Port::LAG;
+                                   port.m_port_id = 108;
+                                   return true;
+                               }
+                               return false;
+                           }, cleanup);
     }
 
     Fixture::Result remove()
@@ -580,6 +622,65 @@ TEST_F(TamIntGraphTest, SamplerRemainsInCreateListWithoutReportExtension)
     EXPECT_EQ(calls, createCalls);
     EXPECT_EQ(graph.sampler, sampleId);
     EXPECT_EQ(remove().status, SAI_STATUS_SUCCESS);
+    expectEmpty();
+}
+
+TEST_F(TamIntGraphTest, SwitchBindWithOneOrTwoInPortsAndDelete)
+{
+    usePort = false;
+    const auto expectedCreate = createCallsFor(order);
+    for (const std::string nameList : {"Ethernet11", "Ethernet112,Ethernet11"})
+    {
+        SCOPED_TRACE(nameList);
+        expectedInPorts = nameList == "Ethernet11" ?
+                          std::vector<sai_object_id_t>{ingressPort} :
+                          std::vector<sai_object_id_t>{107, ingressPort};
+        calls.clear();
+        Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+        ASSERT_EQ(apply(cleanup, &nameList).status, SAI_STATUS_SUCCESS);
+        auto expected = expectedCreate;
+        expected.insert(expected.begin(), "read_ingress_acl");
+        EXPECT_EQ(calls, expected);
+        EXPECT_EQ(graph.port, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(boundAcl, tableId);
+
+        calls.clear();
+        ASSERT_EQ(remove().status, SAI_STATUS_SUCCESS);
+        expected = removeCalls;
+        expected.insert(expected.begin(), "read_ingress_acl");
+        EXPECT_EQ(calls, expected);
+        EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+        expectEmpty();
+    }
+}
+
+TEST_F(TamIntGraphTest, RefusesInvalidInPortsBeforeCreatingObjects)
+{
+    usePort = false;
+    for (const std::string nameList : {"Ethernet999", "Ethernet11,PortChannel1",
+                                       "Ethernet11,Ethernet11", "", ",Ethernet11",
+                                       "Ethernet11,,Ethernet112", "Ethernet11,"})
+    {
+        SCOPED_TRACE(nameList);
+        Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+        const auto result = apply(cleanup, &nameList);
+        EXPECT_STREQ(result.stage, "resolve_in_ports");
+        EXPECT_EQ(result.status, SAI_STATUS_INVALID_PARAMETER);
+        EXPECT_TRUE(calls.empty());
+        EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
+        expectEmpty();
+    }
+}
+
+TEST_F(TamIntGraphTest, RefusesInPortsWithPortBinding)
+{
+    const std::string nameList = "Ethernet11";
+    Fixture::Result cleanup{"none", SAI_STATUS_SUCCESS};
+    const auto result = apply(cleanup, &nameList);
+    EXPECT_STREQ(result.stage, "conflicting_bind_ports");
+    EXPECT_EQ(result.status, SAI_STATUS_INVALID_PARAMETER);
+    EXPECT_TRUE(calls.empty());
+    EXPECT_EQ(boundAcl, SAI_NULL_OBJECT_ID);
     expectEmpty();
 }
 
